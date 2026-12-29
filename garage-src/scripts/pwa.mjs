@@ -14,11 +14,33 @@ for (const [size, name] of [
     .toFile("dist/" + name + ".png");
 }
 fs.writeFileSync("dist/.nojekyll", "");
-const legal = ["preact","tesseract.js","tesseract.js-core","@zxing/browser","@zxing/library","fflate","lucide-preact","@fontsource-variable/manrope","@fontsource-variable/oswald","@fontsource-variable/archivo"].map(name=>{
-  const dir="node_modules/"+name+"/";
-  return name+"\n"+fs.readFileSync(dir+fs.readdirSync(dir).find(f=>/^license/i.test(f)),"utf8")
-})
-fs.writeFileSync("dist/THIRD_PARTY.txt",legal.join("\n\n")+"\n\nidb-keyval © Jake Archibald · Apache-2.0\nTesseract eng.traineddata · Apache-2.0\n")
+const legal = [
+  "preact",
+  "tesseract.js",
+  "tesseract.js-core",
+  "@zxing/browser",
+  "@zxing/library",
+  "fflate",
+  "lucide-preact",
+  "@fontsource-variable/manrope",
+  "@fontsource-variable/oswald",
+  "@fontsource-variable/archivo",
+].map((name) => {
+  const dir = "node_modules/" + name + "/";
+  return (
+    name +
+    "\n" +
+    fs.readFileSync(
+      dir + fs.readdirSync(dir).find((f) => /^license/i.test(f)),
+      "utf8",
+    )
+  );
+});
+fs.writeFileSync(
+  "dist/THIRD_PARTY.txt",
+  legal.join("\n\n") +
+    "\n\nidb-keyval © Jake Archibald · Apache-2.0\nTesseract eng.traineddata · Apache-2.0\n",
+);
 const files = fs
   .readdirSync("dist", { recursive: true })
   .filter(
@@ -28,7 +50,7 @@ const files = fs
   )
   .map((x) => "./" + x.replaceAll("\\", "/"));
 const hash = createHash("sha256");
-for (const x of files.sort())
+for (const x of files.sort().filter((x) => x !== "./guide.gz"))
   hash.update(x).update(fs.readFileSync("dist/" + x));
 const sw = fs
   .readFileSync("scripts/worker.js", "utf8")

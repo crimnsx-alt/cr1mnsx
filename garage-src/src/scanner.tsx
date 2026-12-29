@@ -1,3 +1,5 @@
+import { estimates, images } from "./store";
+import { rounded, gradeLabel, usable, photoUrl } from "./guide";
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
   Camera,
@@ -352,6 +354,7 @@ export function Scanner({
                 <small>Похожее фото из гаража · проверьте вручную</small>
               )}
               {g.items.slice(0, more === g.key ? 60 : 3).map((c) => {
+                const e = estimates.get(c.id);
                 const m = market(prices(), c.id, "В упаковке", s.settings.city),
                   p = profit(
                     Math.round(+buy * 100),
@@ -362,14 +365,32 @@ export function Scanner({
                   );
                 return (
                   <button class="result" onClick={() => accept(c, g.code)}>
+                    {images[c.id] && (
+                      <img
+                        class="scan-thumb"
+                        referrerPolicy="no-referrer"
+                        loading="lazy"
+                        src={photoUrl(images[c.id])}
+                        alt={images[c.id][2] ? "Пример модели" : c.name}
+                        onError={(e) => (e.currentTarget.hidden = true)}
+                      />
+                    )}
                     <b>{c.name}</b>
+                    {!!images[c.id]?.[2] && (
+                      <small>Фото похожего выпуска</small>
+                    )}
                     <small>
                       {c.sku} · {c.year} · {c.color} · {c.kind}
                     </small>
                     <span>
                       {m.median && !m.stale
                         ? "В упаковке · " + rub(m.median)
-                        : "Нет свежей цены"}{" "}
+                        : e
+                          ? (e.grade > 1 ? "≈ " : "") +
+                            rounded(e.amount) +
+                            " · США · " +
+                            gradeLabel[e.grade]
+                          : "Нет свежей цены"}{" "}
                       {m.reliable && +buy > 0
                         ? " · " +
                           (p.net <= 0
@@ -379,7 +400,18 @@ export function Scanner({
                               : "С осторожностью") +
                           " · " +
                           rub(p.net)
-                        : " · Сверить"}
+                        : usable(e) && +buy > 0
+                          ? " · расчёт по США " +
+                            rub(
+                              profit(
+                                Math.round(+buy * 100),
+                                Math.round(usable(e) / 100) * 100,
+                                s.settings.rate,
+                                s.settings.cost,
+                                s.settings.goal,
+                              ).net,
+                            )
+                          : " · Сверить"}
                     </span>
                   </button>
                 );

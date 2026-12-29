@@ -9,6 +9,30 @@ import {
   type Quote,
   type Car,
 } from "./domain.ts";
+import {
+  estimateIndex,
+  type Data,
+  type PhotoIndex,
+  type Estimate,
+} from "./guide";
+export let guide: Data | undefined;
+export let estimates = new Map<string, Estimate>();
+export let images: PhotoIndex = {};
+async function loadFile<T>(name: string, onlineOnly = false): Promise<T> {
+  const res = await fetch("./" + name + ".gz", {
+    cache: onlineOnly ? "no-store" : "default",
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) throw Error(name);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  return JSON.parse(strFromU8(bytes[0] === 31 ? gunzipSync(bytes) : bytes));
+}
+function applyPrices(data: Data) {
+  if (!data?.fx?.rate || !data.quotes || !data.sources)
+    throw Error("Нет справочника");
+  estimates = estimateIndex(cars, data);
+  guide = data;
+}
 const db = createStore("hw-garage-v1", "garage");
 export let state = initial(),
   cars: Car[] = [],
@@ -111,6 +135,9 @@ export async function sync(token?: string, choice?: "pull" | "push") {
 }
 export async function refresh(show = true) {
   try {
+    if (show && !online) throw Error("offline");
+    const current = await loadFile<Data>("guide", true);
+    applyPrices(current);
     const endpoint = import.meta.env.PUBLIC_PRICE_FEED || "./prices.json";
     const r = await fetch(endpoint, {
       cache: "no-store",
@@ -125,7 +152,10 @@ export async function refresh(show = true) {
     await set("feed", { feed, checked }, db);
     if (show)
       toast(
-        list.length ? "Цены обновлены" : "Автоматический источник не подключён",
+        list.length
+          ? "Цены обновлены"
+          : "Справочник проверен · курс ЦБ от " +
+              current.fx.date.split("-").reverse().join("."),
       );
   } catch {
     if (show) toast("Не удалось обновить. Сохранены прежние цены.");
@@ -133,16 +163,20 @@ export async function refresh(show = true) {
   render();
 }
 export async function init(fn: () => void) {
-  const [local, last, raw] = await Promise.all([
+  const [local, last, raw, pics, data] = await Promise.all([
     get("data", db),
     get("feed", db),
     fetch("./catalog.gz").then((r) => r.arrayBuffer()),
+    loadFile<PhotoIndex>("photos").catch(() => ({})),
+    loadFile<Data>("guide").catch(() => null),
   ]);
   const bytes = new Uint8Array(raw);
   const rows = JSON.parse(
     strFromU8(bytes[0] === 31 ? gunzipSync(bytes) : bytes),
   );
   cars = rows.map(makeCar);
+  images = pics;
+  if (data) applyPrices(data);
   cars.forEach((c) => byId.set(c.id, c));
   if (local) {
     state = local.state;

@@ -26,6 +26,22 @@ self.addEventListener("fetch", (event) => {
   const req = event.request,
     u = new URL(req.url);
   if (req.method !== "GET") return;
+  if (
+    req.url.startsWith(root) &&
+    u.pathname.endsWith("/guide.gz") &&
+    req.cache === "no-store"
+  ) {
+    event.respondWith(
+      (async () => {
+        const store = await caches.open(cacheName);
+        const fresh = await fetch(req);
+        if (fresh.ok)
+          await store.put(new URL("guide.gz", root).href, fresh.clone());
+        return fresh;
+      })(),
+    );
+    return;
+  }
   if (req.url.startsWith(root) && !u.pathname.endsWith("/prices.json")) {
     event.respondWith(
       (async () => {
@@ -36,8 +52,12 @@ self.addEventListener("fetch", (event) => {
       })(),
     );
   } else if (
-    u.hostname === "static.wikia.nocookie.net" &&
-    u.pathname.startsWith("/hotwheels/images/")
+    (u.hostname === "hotwheelsdb.com" && u.pathname.startsWith("/images/")) ||
+    (u.hostname === "www.hwcgarage.com" && u.pathname.startsWith("/_img/")) ||
+    (u.hostname === "www.southtexasdiecast.com" &&
+      u.pathname.startsWith("/hwguide/images/")) ||
+    (u.hostname === "static.wikia.nocookie.net" &&
+      u.pathname.startsWith("/hotwheels/images/"))
   ) {
     event.respondWith(
       (async () => {

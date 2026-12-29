@@ -83,6 +83,8 @@ import {
   type State,
 } from "./domain";
 import { Scanner, ocr, fromFile } from "./scanner";
+import { guide, estimates, images } from "./store";
+import { gradeLabel, rounded, usable, photoUrl, photoCredit } from "./guide";
 const root = document.getElementById("app")!;
 const tabs = [
   ["home", "Главная", House],
@@ -310,36 +312,66 @@ function Picture({
   actual?: boolean;
 }) {
   const n = c.year === 2025 ? featured.indexOf(c.sku) : -1;
-  const [failed, fail] = useState(false);
-  pic = pic || s.items.find((i) => i.car === c.id && i.pic)?.pic;
-  const url =
-    pic ||
-    (c.img &&
-      "https://static.wikia.nocookie.net/hotwheels/images/" +
-        c.img +
-        "/revision/latest/scale-to-width-down/480");
-  if (!failed && url && (pic || actual || n < 0))
+  const [attempt, fail] = useState(0);
+  const user = pic || s.items.find((i) => i.car === c.id && i.pic)?.pic;
+  const data = images[c.id];
+  const extra: Record<string, string> = {
+    "2026-JJK02-Mainline":
+      "https://www.hallsguide.com/wp-content/uploads/2026/03/154.jpg",
+    "2026-JJH49-Mainline":
+      "https://www.hallsguide.com/wp-content/uploads/2026/03/163.jpg",
+    "2026-JJL84-Mainline":
+      "https://wheelcollectors.com/cdn/shop/files/20261103_095154_540x.jpg?v=1793727653",
+    "2025-JBB86-Mainline":
+      "https://wheelcollectors.com/cdn/shop/files/20261210_142000_540x.jpg?v=1797016243",
+  };
+  const links = [
+    { url: user, caption: "" },
+    {
+      url: data && photoUrl(data),
+      caption:
+        data?.[2] === 2 ? "Другой год" : data?.[2] === 1 ? "Пример модели" : "",
+    },
+    { url: extra[c.id], caption: "" },
+    {
+      url:
+        c.img &&
+        "https://static.wikia.nocookie.net/hotwheels/images/" +
+          c.img +
+          "/revision/latest/scale-to-width-down/480",
+      caption: "",
+    },
+  ].filter((p) => p.url);
+  const next = links[attempt];
+  if (next)
     return (
-      <img
-        loading="lazy"
-        decoding="async"
-        referrerPolicy="no-referrer"
-        src={url}
-        alt={c.name}
-        onError={() => fail(true)}
-      />
+      <>
+        <img
+          key={next.url}
+          loading={actual ? "eager" : "lazy"}
+          decoding="async"
+          referrerPolicy="no-referrer"
+          src={next.url}
+          alt={c.name}
+          onError={() => fail((a) => a + 1)}
+        />
+        {next.caption && <small class="photo-caption">{next.caption}</small>}
+      </>
     );
   if (n >= 0)
     return (
-      <div
-        role="img"
-        aria-label={"Иллюстрация " + c.name}
-        class="sprite"
-        style={{
-          backgroundPosition:
-            (n % 3) * 50 + "% " + (Math.floor(n / 3) * 100) / 3 + "%",
-        }}
-      />
+      <>
+        <div
+          role="img"
+          aria-label={"Иллюстрация " + c.name}
+          class="sprite"
+          style={{
+            backgroundPosition:
+              (n % 3) * 50 + "% " + (Math.floor(n / 3) * 100) / 3 + "%",
+          }}
+        />
+        <small class="photo-caption">Иллюстрация</small>
+      </>
     );
   return <Profile c={c} />;
 }
@@ -356,6 +388,8 @@ function Star({ c }: { c: Car }) {
   );
 }
 function Card({ c, condition }: { c: Car; condition?: string }) {
+  const e =
+    !condition || condition === conditions[0] ? estimates.get(c.id) : undefined;
   const m = mkt(c, condition),
     qty = inGarage(c.id);
   return (
@@ -374,13 +408,23 @@ function Card({ c, condition }: { c: Car; condition?: string }) {
           {c.no ? " · №" + c.no : ""}
         </small>
         <div class="row card-foot">
-          {m.median ? (
-            <b>
-              {rub(m.median)}
-              {m.stale ? " · архив" : ""}
-            </b>
+          {m.median && !m.stale ? (
+            <div>
+              <b>{rub(m.median)}</b>
+              <small>Объявления РФ</small>
+            </div>
+          ) : e ? (
+            <div>
+              <b>
+                {e.grade >= 2 ? "≈ " : ""}
+                {rounded(e.amount)}
+              </b>
+              <small>
+                {e.flag ? "Проверить цену" : "США · " + gradeLabel[e.grade]}
+              </small>
+            </div>
           ) : (
-            <span>Проверить цену</span>
+            <span>{m.stale ? "Архив цен" : "Проверить цену"}</span>
           )}
           <ArrowRight size={16} />
         </div>
@@ -475,6 +519,8 @@ function Catalog({ likes = false }: { likes?: boolean }) {
     const rows = matches(query).filter(
       (c) =>
         (!likes || stars(c)) &&
+        (f.mode !== "По артикулу" || estimates.get(c.id)?.grade === 0) &&
+        (f.mode !== "С фото выпуска" || images[c.id]?.[2] === 0) &&
         (f.kind === "Все" || f.kind === c.kind) &&
         (!f.year || c.year === +f.year) &&
         (!f.color || colorRu(c.color) === f.color) &&
@@ -485,10 +531,13 @@ function Catalog({ likes = false }: { likes?: boolean }) {
     if (f.min || f.max || f.mode === "С ценой" || f.mode === "Выгодные")
       return rows.filter((c) => {
         const m = mkt(c, f.condition);
+        const g =
+          f.condition === conditions[0] ? estimates.get(c.id) : undefined;
+        const amount = m.median && !m.stale ? m.median : usable(g);
         if (
-          !m.median ||
-          (f.min && m.median < cash(f.min)) ||
-          (f.max && m.median > cash(f.max))
+          !amount ||
+          (f.min && amount < cash(f.min)) ||
+          (f.max && amount > cash(f.max))
         )
           return false;
         if (f.mode === "Выгодные")
@@ -509,7 +558,7 @@ function Catalog({ likes = false }: { likes?: boolean }) {
         return true;
       });
     return rows;
-  }, [query, f, s, feed]);
+  }, [query, f, s, feed, guide]);
   useEffect(() => {
     if (!likes && scrollY) window.scrollTo(0, scrollY);
   }, []);
@@ -595,6 +644,8 @@ function Catalog({ likes = false }: { likes?: boolean }) {
                 "В гараже",
                 "Избранное",
                 "С ценой",
+                "По артикулу",
+                "С фото выпуска",
                 "Выгодные",
               ]}
             />
@@ -801,13 +852,13 @@ function Home() {
             Все выпуски · {count(all().length)} <ArrowRight size={17} />
           </button>
           <small class="note">
-            В подборке используются иллюстрации. Сверяйте артикул и цвет с
-            упаковкой.
+            Цены в рублях по Hall’s Guide. Значок ≈ означает ориентир по похожим
+            выпускам или группе.
           </small>
           <button class="sync" onClick={() => refresh()}>
             <RefreshCw size={16} />
-            {feed.length
-              ? "Проверка цен · " + date(checked)
+            {guide
+              ? "Курс ЦБ от " + date(guide.fx.date) + " · Обновить"
               : "Проверить обновления цен"}
           </button>
         </>
@@ -1041,6 +1092,32 @@ function Recommendation({
   const m = mkt(c, cond),
     cfg = s.settings,
     p = profit(buy, m.median, cfg.rate, cfg.cost, cfg.goal);
+  const amount = cond === conditions[0] ? usable(estimates.get(c.id)) : 0;
+  if (!m.reliable && amount && buy > 0) {
+    const calc = profit(
+      buy,
+      Math.round(amount / 100) * 100,
+      cfg.rate,
+      cfg.cost,
+      cfg.goal,
+    );
+    return (
+      <div class="advice warn">
+        <b>
+          {calc.net <= 0
+            ? "Прибыли нет"
+            : calc.roi >= cfg.goal
+              ? "Есть запас по цене"
+              : "Ниже цели по доходности"}
+        </b>
+        <p>
+          Если продать за {rounded(amount)}, результат {rub(calc.net)}. Это
+          расчёт по ценам США. Для рекомендации по России добавьте три
+          сопоставимых объявления.
+        </p>
+      </div>
+    );
+  }
   const [title, cls] = !m.reliable
     ? ["Недостаточно данных", ""]
     : !buy
@@ -1078,15 +1155,74 @@ function Recommendation({
     </div>
   );
 }
+function ForeignPrice({ c }: { c: Car }) {
+  const e = estimates.get(c.id);
+  if (!e || !guide) return null;
+  const descriptions = [
+    "Артикул совпал с записью в справочнике.",
+    "Совпадают модель и выпуск. Проверьте декор и цвет.",
+    "Вариант точно не определён. Указана цена модели этого года по доступным вариантам.",
+    "Для этого выпуска нет отдельной цены. Ориентир по другим вариантам этой модели.",
+    "Для модели нет цены. Показана медиана серии.",
+    "Для модели нет цены. Показана медиана категории за близкие годы.",
+  ];
+  return (
+    <section class="foreign">
+      <div class="row">
+        <small>
+          {e.grade >= 4
+            ? "Медиана группы · США"
+            : "Справочник США · в упаковке"}
+        </small>
+        <span class="tag">{gradeLabel[e.grade]}</span>
+      </div>
+      <h2>
+        {e.grade >= 2 ? "≈ " : ""}
+        {rounded(e.amount)}
+      </h2>
+      <p>
+        {descriptions[e.grade]}{" "}
+        {e.grade >= 3 && "В выборке " + e.sample + " шт."}
+      </p>
+      {e.flag && (
+        <b class="negative">
+          Необычно высокая оценка. Сначала проверьте объявления.
+        </b>
+      )}
+      <details>
+        <summary>Как посчитано</summary>
+        <p>
+          Оценка в долларах пересчитана по курсу ЦБ РФ за {date(guide.fx.date)}.
+          Один доллар —{" "}
+          {guide.fx.rate.toLocaleString("ru-RU", { maximumFractionDigits: 4 })}{" "}
+          ₽. Без доставки и комиссий.
+        </p>
+        {e.grade < 3 && (
+          <small>
+            Проверено {date(e.checked)}
+            {e.updated ? " · Источник обновлён " + date(e.updated) : ""}
+          </small>
+        )}
+        {e.grade === 3 && (
+          <small>
+            Пример из выборки · {e.sku} · {e.year}
+          </small>
+        )}
+        <div class="links">
+          <Link href={e.source}>Hall’s Guide</Link>
+          <Link href="https://www.cbr.ru/currency_base/daily/">Курс ЦБ</Link>
+        </div>
+      </details>
+    </section>
+  );
+}
 function Detail({ c }: { c: Car }) {
   const [cond, change] = useState(conditions[0]),
     [modal, open] = useState(""),
-    [buy, setBuy] = useState(""),
-    [photo, setPhoto] = useState(false);
+    [buy, setBuy] = useState("");
+  const estimate = cond === conditions[0] ? estimates.get(c.id) : undefined;
   const m = mkt(c, cond),
-    st = storesFor(c.id, cond),
-    n = featured.indexOf(c.sku),
-    ill = n >= 0 && c.year === 2025;
+    st = storesFor(c.id, cond);
   const sales = s.items.filter(
     (i) => i.car === c.id && i.sold && i.condition === cond,
   );
@@ -1098,23 +1234,28 @@ function Detail({ c }: { c: Car }) {
       <Head title="Карточка модели" extra={<Star c={c} />} />
       <div class="detail">
         <div class="box info">
-          <div class="big-photo">
+          <button
+            type="button"
+            class="big-photo"
+            aria-label="Увеличить фото"
+            onClick={() => open("enlarge")}
+          >
             <Picture
-              key={c.id + photo}
+              key={c.id}
               c={c}
-              actual={photo}
+              actual
               pic={s.items.find((i) => i.car === c.id && i.pic)?.pic}
             />
-          </div>
-          {ill && (
-            <small>
-              Иллюстрация для ориентира {" "}
-              {c.img && (
-                <button class="text" onClick={() => setPhoto(!photo)}>
-                  {photo ? "К иллюстрации" : "Загрузить фото"}
-                </button>
-              )}
-            </small>
+          </button>
+          {modal === "enlarge" && (
+            <Dialog title={c.name} close={() => open("")}>
+              <div class="big-photo enlarged">
+                <Picture c={c} actual />
+              </div>
+              <p>
+                {c.sku} · {c.year} · {c.color}
+              </p>
+            </Dialog>
           )}
           <div class="row">
             <span class={"tag " + c.kind}>{c.kind}</span>
@@ -1132,6 +1273,11 @@ function Detail({ c }: { c: Car }) {
               " · " + colorNames[colorRu(c.color)]}
           </p>
           <div class="links">
+            {images[c.id] && (
+              <Link href={photoCredit(images[c.id]).url}>
+                {photoCredit(images[c.id]).title}
+              </Link>
+            )}
             {c.img && (
               <Link
                 href={
@@ -1139,7 +1285,7 @@ function Detail({ c }: { c: Car }) {
                   c.img.split("/").at(-1)
                 }
               >
-                Фото и автор
+                Фото Wiki
               </Link>
             )}
             <Link href={"https://www.google.com/search?tbm=isch&q=" + qstr(c)}>
@@ -1169,12 +1315,13 @@ function Detail({ c }: { c: Car }) {
             val={cond}
             on={change}
           />
+          {estimate && <ForeignPrice c={c} />}
           <small>
             {s.settings.city || "Россия"} · {m.current.length} объявл.{" "}
             {m.all.length > 0 && " · " + date(m.all[0].date)}
           </small>
           <h1>
-            {m.median ? rub(m.median) : "Нет цен"}{" "}
+            {m.median ? rub(m.median) : <small>Цен объявлений пока нет</small>}{" "}
             {m.median > 0 && <small>{m.stale ? "архив" : "медиана"}</small>}
           </h1>
           {m.median > 0 && (
@@ -1272,10 +1419,16 @@ function Calc({ c, buy, cond }: { c?: Car; buy: number; cond: string }) {
   const [pick, setPick] = useState(false),
     [add, setAdd] = useState(false),
     cfg = s.settings;
+  const ref = c && cond === conditions[0] ? usable(estimates.get(c.id)) : 0;
   const m = c && mkt(c, cond),
     [v, set] = useState({
       buy: buy ? String(buy / 100) : "",
-      sale: m?.median && !m.stale ? String(m.median / 100) : "",
+      sale:
+        m?.median && !m.stale
+          ? String(m.median / 100)
+          : ref
+            ? String(Math.round(ref / 100))
+            : "",
       rate: String(cfg.rate),
       pack: "",
       ship: "",
@@ -1322,7 +1475,9 @@ function Calc({ c, buy, cond }: { c?: Car; buy: number; cond: string }) {
                 " · " +
                 m.current.length +
                 " шт."
-              : "Нет свежих цен. Укажите свою цену продажи."}
+              : ref
+                ? "Подставлен ориентир США, пересчитанный в ₽. Уточните цену для своего города."
+                : "Нет свежих цен. Укажите свою цену продажи."}
           </small>
         )}
         <div class="pair">
@@ -2000,11 +2155,36 @@ function SettingsPage() {
         <button class="primary">Сохранить</button>
       </form>
       <div class="box">
+        <h2>Зарубежные цены</h2>
+        {guide && (
+          <>
+            <p>
+              В справочнике сопоставлено{" "}
+              {count(Object.keys(guide.quotes).length)} выпусков и моделей. Для
+              остальных показаны отдельные ориентиры по похожим выпускам или
+              группам, если есть выборка.
+            </p>
+            <small>
+              Курс ЦБ от {date(guide.fx.date)} ·{" "}
+              {guide.fx.rate.toLocaleString("ru-RU", {
+                maximumFractionDigits: 4,
+              })}{" "}
+              ₽ за доллар. Проверка курса каждый день. Оценки по группам не
+              подставляются в калькулятор.
+            </small>
+          </>
+        )}
+        <div class="links">
+          <Link href="https://www.hallsguide.com/price-guide-index/">
+            Hall’s Guide
+          </Link>
+          <Link href="https://hotwheelsdb.com/">HotWheelsDB</Link>
+        </div>
         <h2>Цены в России</h2>
         <p>
           {feed.length
             ? "Загружено записей · " + feed.length + " · " + date(checked)
-            : "Автоматическая лента не подключена. В карточке выпуска откройте Авито и добавьте цены похожих объявлений."}
+            : "Локальные цены берутся из добавленных объявлений. Цены США отображаются отдельно."}
         </p>
         <small>
           Наблюдения за 30 дней. Одинаковые ссылки учитываются один раз. В
@@ -2291,7 +2471,6 @@ function PriceCapture({
             e.currentTarget.value = "";
             wait(true);
             try {
-
               const canvas = await fromFile(file),
                 w = await ocr();
               const text = (await w.recognize(canvas)).data.text;

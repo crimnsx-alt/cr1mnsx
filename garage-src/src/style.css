@@ -1156,3 +1156,86 @@ textarea {
     gap: 3.4cqw;
   }
 }
+.foreign {
+  display: grid;
+  gap: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 14px;
+}
+.foreign h2 {
+  font-size: 29px;
+  letter-spacing: -1px;
+}
+.foreign p {
+  font-size: 13px;
+}
+.foreign .tag {
+  background: var(--paper);
+  font-size: 11px;
+}
+.foreign summary {
+  color: var(--red);
+  font-weight: 750;
+  font-size: 13px;
+  cursor: pointer;
+}
+.foreign details > * + * {
+  margin-top: 8px;
+}
+.foreign .links a {
+  font-size: 12px;
+}
+.photo-caption {
+  position: absolute;
+  bottom: 0;
+  left: 2px;
+  background: #1a1b20c9;
+  color: #fff;
+  padding: 3px 6px;
+  border-radius: 6px;
+  max-width: 95%;
+  font-size: 10px;
+}
+.thumb .photo-caption {
+  display: none;
+}
+.card-foot small {
+  font-size: 11px;
+  margin-top: 3px;
+}
+.card-foot b {
+  font-size: 18px;
+}
+.card-foot > div {
+  text-align: left;
+}
+.scan-thumb {
+  width: 100px;
+  height: 56px;
+  object-fit: contain;
+  align-self: start;
+  border-radius: 8px;
+}
+.photo img,
+.big-photo img,
+.thumb img,
+.scan-thumb {
+  background: white;
+}
+.big-photo {
+  padding: 10px;
+}
+.info button.big-photo {
+  min-height: 0;
+  border: none;
+  border-radius: 12px;
+  background: white;
+  cursor: zoom-in;
+}
+.info .big-photo.enlarged {
+  aspect-ratio: auto;
+  height: min(60svh, 460px);
+  background: white;
+}
