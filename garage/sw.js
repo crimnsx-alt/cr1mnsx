@@ -1,0 +1,61 @@
+const cacheName = "hw-garage-bc6a4b66dc5ed0",
+  assets = ["./THIRD_PARTY.txt","./_astro/archivo-extra-wght-normal.CocPwZJt.woff2","./_astro/archivo-latin-ext-wght-normal.Ctz4VS1N.woff2","./_astro/archivo-latin-wght-normal.D7X7RNDt.woff2","./_astro/archivo-vietnamese-wght-normal.CAh1r1LY.woff2","./_astro/banner.D1kIbcFp.webp","./_astro/esm.C3ZHz8rp.js","./_astro/index.CGJhmVNg.js","./_astro/index.DbiMxMtq.css","./_astro/index.astro_astro_type_script_index_0_lang.BwWy6_-M.js","./_astro/manrope-cyrillic-wght-normal.CxyjsQmI.woff2","./_astro/manrope-extra-wght-normal.3zZWPSWo.woff2","./_astro/manrope-greek-wght-normal.v5EedjdI.woff2","./_astro/manrope-latin-ext-wght-normal.pZew50i2.woff2","./_astro/manrope-latin-wght-normal.DJf-PKTH.woff2","./_astro/manrope-vietnamese-wght-normal.DbIfQeFN.woff2","./_astro/models.BQqIk4oB.webp","./_astro/oswald-cyrillic-ext-wght-normal.DdXlgcsj.woff2","./_astro/oswald-cyrillic-wght-normal.CWgTmfrE.woff2","./_astro/oswald-extra-wght-normal.BmOxGWw2.woff2","./_astro/oswald-latin-ext-wght-normal.C3L2sSwD.woff2","./_astro/oswald-latin-wght-normal.D3M4q0oB.woff2","./_astro/oswald-vietnamese-wght-normal.8cZexqtv.woff2","./apple.png","./catalog.gz","./icon.png","./index.html","./manifest.webmanifest","./ocr/eng.traineddata.gz","./ocr/tesseract-core-lstm.wasm.js","./ocr/worker.min.js","./small.png"];
+const root = self.registration.scope;
+self.addEventListener("install", (event) =>
+  event.waitUntil(
+    (async () => {
+      const store = await caches.open(cacheName);
+      await store.addAll(
+        assets.map((x) => new Request(new URL(x, root), { cache: "reload" })),
+      );
+      await self.skipWaiting();
+    })(),
+  ),
+);
+self.addEventListener("activate", (event) =>
+  event.waitUntil(
+    (async () => {
+      for (const key of await caches.keys())
+        if (key.startsWith("hw-garage-") && key !== cacheName)
+          await caches.delete(key);
+      await self.clients.claim();
+    })(),
+  ),
+);
+self.addEventListener("fetch", (event) => {
+  const req = event.request,
+    u = new URL(req.url);
+  if (req.method !== "GET") return;
+  if (req.url.startsWith(root) && !u.pathname.endsWith("/prices.json")) {
+    event.respondWith(
+      (async () => {
+        const store = await caches.open(cacheName);
+        const key =
+          req.mode === "navigate" ? new URL("index.html", root).href : req.url;
+        return (await store.match(key)) || fetch(req);
+      })(),
+    );
+  } else if (
+    u.hostname === "static.wikia.nocookie.net" &&
+    u.pathname.startsWith("/hotwheels/images/")
+  ) {
+    event.respondWith(
+      (async () => {
+        const store = await caches.open(cacheName),
+          hit = await store.match(req);
+        if (hit) return hit;
+        const r = await fetch(req);
+        if (r.ok || r.type === "opaque") {
+          const keys = (await store.keys()).filter((x) =>
+            x.url.startsWith(u.origin),
+          );
+          if (keys.length >= 35) await store.delete(keys[0]);
+          try {
+            await store.put(req, r.clone());
+          } catch {}
+        }
+        return r;
+      })(),
+    );
+  }
+});

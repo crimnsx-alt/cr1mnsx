@@ -1,0 +1,51 @@
+name: Build and update HW Garage
+on:
+  push:
+    branches: [main]
+    paths: ['garage-src/**', '.github/workflows/garage.yml']
+  workflow_dispatch:
+  schedule:
+    - cron: '39 2,14 * * *'
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: garage-build
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.event_name != 'schedule' || vars.GARAGE_FEED_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: garage-src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: garage-src/package-lock.json
+      - run: npm ci
+      - run: npm run check && npm test
+      - run: npm run refresh
+        env:
+          PRICE_SOURCE_URL: ${{ secrets.PRICE_SOURCE_URL }}
+          PRICE_SOURCE_TOKEN: ${{ secrets.PRICE_SOURCE_TOKEN }}
+      - run: npm run build
+        env:
+          PUBLIC_GARAGE_API: ${{ vars.PUBLIC_GARAGE_API }}
+      - name: Update only the garage directory
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rsync -a --delete garage-src/dist/ garage/
+          git add -- garage/ garage-src/public/prices.json
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update HW Garage static build"
+          git push
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds"
+

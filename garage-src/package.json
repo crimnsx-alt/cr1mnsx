@@ -1,0 +1,39 @@
+{
+  "name": "hw-garage-ru",
+  "private": true,
+  "type": "module",
+  "version": "1.0.0",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build && node scripts/pwa.mjs",
+    "preview": "astro preview",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
+    "check": "tsc --noEmit",
+    "server": "node server/main.mjs",
+    "refresh": "node scripts/refresh.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/archivo": "^6.0.1",
+    "@fontsource-variable/manrope": "^6.0.0",
+    "@fontsource-variable/oswald": "^6.0.1",
+    "@zxing/browser": "^0.1.5",
+    "astro": "6.3.8",
+    "fflate": "^0.8.2",
+    "idb-keyval": "^6.2.1",
+    "lucide-preact": "1.96.0",
+    "pg": "^8.13.1",
+    "preact": "^10.26.0",
+    "tesseract.js": "^6.0.1"
+  },
+  "devDependencies": {
+    "@tesseract.js-data/eng": "^1.0.0",
+    "@types/node": "^24.0.0",
+    "prettier": "^3.10.3",
+    "sharp": "0.35.6",
+    "typescript": "^5.9.2"
+  },
+  "overrides": {
+    "sharp": "0.35.6",
+    "esbuild": "0.28.1"
+  }
+}
