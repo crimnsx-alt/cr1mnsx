@@ -16,6 +16,7 @@
     "@fontsource-variable/archivo": "^6.0.1",
     "@fontsource-variable/manrope": "^6.0.0",
     "@fontsource-variable/oswald": "^6.0.1",
+    "@huggingface/transformers": "^4.4.0",
     "@zxing/browser": "^0.1.5",
     "astro": "6.3.8",
     "fflate": "^0.8.2",

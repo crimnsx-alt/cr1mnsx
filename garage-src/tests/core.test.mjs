@@ -80,3 +80,17 @@ test("backup validation and unsafe links", () => {
   assert.ok(!validQuote(row(22, "javascript:alert(1)")));
   assert.ok(!validState({ ...initial(), items: [{}] }));
 });
+
+test("cropped names keep plausible variants without completing partial product codes", () => {
+  const skyline = recognize("SAN SKY", cars).flat();
+  assert.ok(skyline.some((c) => c.name.includes("Skyline")));
+  assert.ok(skyline.every((c) => c.name.toLowerCase().includes("san sky")));
+  assert.deepEqual(recognize("HYW5", cars), []);
+  assert.deepEqual(recognize("wheels mattel china", cars), []);
+  assert.deepEqual(recognize("xxxx yyyy", cars), []);
+  assert.ok(
+    recognize("F40 COMPET", cars)
+      .flat()
+      .some((c) => c.sku === "HYW59"),
+  );
+});

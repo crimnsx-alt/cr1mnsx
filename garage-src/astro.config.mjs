@@ -17,5 +17,8 @@ export default defineConfig({
   output: "static",
   site: "https://crimnsx-alt.github.io",
   base: process.env.BASE_PATH || "/cr1mnsx/garage/",
-  vite: { esbuild: { jsx: "automatic", jsxImportSource: "preact" } },
+  vite: {
+    worker: { format: "es" },
+    esbuild: { jsx: "automatic", jsxImportSource: "preact" },
+  },
 });

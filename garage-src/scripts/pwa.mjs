@@ -16,6 +16,7 @@ for (const [size, name] of [
 fs.writeFileSync("dist/.nojekyll", "");
 const legal = [
   "preact",
+  "@huggingface/transformers",
   "tesseract.js",
   "tesseract.js-core",
   "@zxing/browser",
@@ -39,6 +40,8 @@ const legal = [
 fs.writeFileSync(
   "dist/THIRD_PARTY.txt",
   legal.join("\n\n") +
+    "\n\nONNX Runtime\n" +
+    fs.readFileSync("scripts/licenses/onnxruntime.txt", "utf8") +
     "\n\nidb-keyval © Jake Archibald · Apache-2.0\nTesseract eng.traineddata · Apache-2.0\n",
 );
 const files = fs

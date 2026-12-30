@@ -2339,7 +2339,7 @@ function App() {
     ) : page === "new" ? (
       <NewCar />
     ) : page === "scan" ? (
-      <Scanner view={view} search={homeSearch} back={back} />
+      <Scanner Picture={Picture} view={view} search={homeSearch} back={back} />
     ) : page === "garage" ? (
       <Garage />
     ) : page === "shops" ? (

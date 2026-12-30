@@ -1,3 +1,12 @@
+import {
+  CameraResult,
+  detection,
+  type Detection,
+  type Target,
+  type PhotoComponent,
+} from "./camera-result";
+import { paintVideo, visibleRect } from "./tracking";
+
 import { estimates, images } from "./store";
 import { rounded, gradeLabel, usable, photoUrl } from "./guide";
 import { useEffect, useRef, useState } from "preact/hooks";
@@ -6,15 +15,19 @@ import {
   Images,
   ScanLine,
   ChevronLeft,
-  Check,
+  Pause,
+  Play,
+  Zap,
+  ZapOff,
   X,
   Search,
 } from "lucide-preact";
-import { state as s, save, all, find, prices, toast } from "./store";
+import { state as s, save, all, find, prices } from "./store";
 import { market, rub, profit, type Car } from "./domain";
 import { recognize, signature, distance } from "./recognize";
-import type { Worker } from "tesseract.js";
-let worker: Promise<Worker> | undefined;
+import type { Worker as OCRWorker } from "tesseract.js";
+import type { VisualMatch } from "./vision/matches";
+let worker: Promise<OCRWorker> | undefined;
 export function ocr() {
   if (!worker)
     worker = import("tesseract.js")
@@ -35,18 +48,67 @@ export function ocr() {
       });
   return worker;
 }
-type Result = { key: string; items: Car[]; code?: string };
-type Marker = { group: Car[]; x: number; y: number };
-function frame(img: HTMLVideoElement | HTMLImageElement, live = false) {
-  const w = img instanceof HTMLVideoElement ? img.videoWidth : img.naturalWidth,
-    h = img instanceof HTMLVideoElement ? img.videoHeight : img.naturalHeight;
+type Result = { key: string; items: Car[]; code?: string; partial?: boolean };
+function frame(
+  img: HTMLVideoElement | HTMLImageElement,
+  live = false,
+  photo = false,
+) {
+  const { width: w, height: h } =
+    img instanceof HTMLVideoElement
+      ? visibleRect(
+          img.videoWidth,
+          img.videoHeight,
+          img.clientWidth / img.clientHeight,
+        )
+      : { width: img.naturalWidth, height: img.naturalHeight };
   if (!w || !h) throw Error("Камера ещё не готова");
   const canvas = document.createElement("canvas"),
-    scale = Math.min(1.6, (live ? 1050 : 1900) / Math.max(w, h));
-  canvas.width = w * scale;
-  canvas.height = h * scale;
-  canvas.getContext("2d")!.drawImage(img, 0, 0, canvas.width, canvas.height);
+    scale = Math.min(
+      1.6,
+      (live ? (photo ? 512 : 1200) : 1900) / Math.max(w, h),
+    );
+  canvas.width = Math.round(w * scale);
+  canvas.height = Math.round(h * scale);
+  const ctx = canvas.getContext("2d")!;
+  if (img instanceof HTMLVideoElement) paintVideo(img, ctx);
+  else ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
   return canvas;
+}
+// A single dark label on a grey or patterned package can disappear in sparse-text mode.
+// Isolate the middle band and boost ink contrast before retrying.
+function labelBand(canvas: HTMLCanvasElement) {
+  const top = Math.round(canvas.height * 0.3);
+  const height = canvas.height - 2 * top;
+  const band = document.createElement("canvas");
+  band.width = Math.min(680, canvas.width);
+  band.height = Math.round((height * band.width) / canvas.width);
+  const ctx = band.getContext("2d")!;
+  ctx.drawImage(
+    canvas,
+    0,
+    top,
+    canvas.width,
+    height,
+    0,
+    0,
+    band.width,
+    band.height,
+  );
+  const pixels = ctx.getImageData(0, 0, band.width, band.height);
+  const bytes = pixels.data;
+  let sum = 0;
+  for (let i = 0; i < bytes.length; i += 4) {
+    bytes[i] = (bytes[i] + 2 * bytes[i + 1] + bytes[i + 2]) / 4;
+    sum += bytes[i];
+  }
+  const mean = sum / (bytes.length / 4);
+  for (let i = 0; i < bytes.length; i += 4) {
+    const ink = mean > 128 ? mean - bytes[i] : bytes[i] - mean;
+    bytes[i] = bytes[i + 1] = bytes[i + 2] = 255 - (ink - 24) * 4;
+  }
+  ctx.putImageData(pixels, 0, 0);
+  return { band, top, height };
 }
 export async function fromFile(file: File) {
   const url = URL.createObjectURL(file);
@@ -61,10 +123,12 @@ export async function fromFile(file: File) {
 }
 const previous = new Map<string, Result>();
 export function Scanner({
+  Picture,
   view,
   search,
   back,
 }: {
+  Picture: PhotoComponent;
   view: (c: Car) => void;
   search: (q: string) => void;
   back: () => void;
@@ -74,9 +138,50 @@ export function Scanner({
     running = useRef(false),
     ended = useRef(false),
     generation = useRef(0),
-    last = useRef<number[]>([]);
-  const [markers, mark] = useState<Marker[]>([]),
-    [ratio, setRatio] = useState(1);
+    last = useRef<number[]>([]),
+    lastRead = useRef(0),
+    challenger = useRef(""),
+    visualWorker = useRef<globalThis.Worker>(),
+    cancelVisual = useRef<() => void>(),
+    modeRef = useRef("package"),
+    autoRef = useRef(false),
+    starting = useRef(false);
+  const [mode, setMode] = useState("package"),
+    [opening, setOpening] = useState(false),
+    [torch, setTorch] = useState(false),
+    [hasTorch, setHasTorch] = useState(false);
+  const [match, mark] = useState<Detection>();
+  const hasPhotos = s.items.some((i) => i.pic && find(i.car));
+  const [frozen, freeze] = useState(false);
+  function pause() {
+    const v = video.current;
+    if (!v || !stream.current) return;
+    if (frozen) {
+      mark(undefined);
+      last.current = [];
+      v.play()
+        .then(() => {
+          if (stream.current) {
+            freeze(false);
+            autoRef.current = true;
+            toggle(true);
+          }
+        })
+        .catch(() => say("Не удалось продолжить. Откройте камеру заново."));
+    } else {
+      autoRef.current = false;
+      toggle(false);
+      generation.current++;
+      if (cancelVisual.current) {
+        cancelVisual.current();
+        visualWorker.current?.terminate();
+        visualWorker.current = undefined;
+      }
+      v.pause();
+      freeze(true);
+      say("Кадр остановлен. Нажмите на карточку, чтобы открыть выпуск.");
+    }
+  }
   const [live, setLive] = useState(false),
     [auto, toggle] = useState(false),
     [loading, load] = useState(false),
@@ -90,14 +195,23 @@ export function Scanner({
     [more, expand] = useState("");
   function stop() {
     generation.current++;
-    mark([]);
+    cancelVisual.current?.();
+    visualWorker.current?.terminate();
+    visualWorker.current = undefined;
+    mark(undefined);
     stream.current?.getTracks().forEach((t) => t.stop());
     stream.current = undefined;
+    if (video.current) video.current.srcObject = null;
+    freeze(false);
     setLive(false);
     toggle(false);
+    autoRef.current = false;
+    setTorch(false);
+    setHasTorch(false);
     last.current = [];
   }
   useEffect(() => {
+    void ocr().catch(() => {});
     const hide = () => {
       if (document.hidden) stop();
     };
@@ -109,6 +223,17 @@ export function Scanner({
     };
   }, []);
   async function start() {
+    if (starting.current || stream.current) return;
+    if (!window.isSecureContext) {
+      say(
+        "Камере нужен HTTPS. На телефоне откройте опубликованный сайт по HTTPS или выберите фотографию.",
+      );
+      return;
+    }
+    if (!visual) void ocr().catch(() => {});
+    starting.current = true;
+    setOpening(true);
+    const session = generation.current;
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw Error();
       const camera = await navigator.mediaDevices.getUserMedia({
@@ -119,24 +244,185 @@ export function Scanner({
         },
         audio: false,
       });
-      if (ended.current) {
+      if (ended.current || session !== generation.current) {
         camera.getTracks().forEach((t) => t.stop());
         return;
       }
       stream.current = camera;
       video.current!.srcObject = camera;
-      await video.current!.play();
       setLive(true);
+      await video.current!.play();
+      if (ended.current || session !== generation.current) return;
       toggle(true);
-      setRatio(video.current!.videoWidth / video.current!.videoHeight || 1);
-      say("Наведите камеру на название или артикул.");
-      ocr().catch(() => {});
-    } catch {
+      autoRef.current = true;
+      const track = camera.getVideoTracks()[0];
+      const caps = track.getCapabilities?.() as MediaTrackCapabilities & {
+        torch?: boolean;
+      };
+      setHasTorch(!!caps?.torch);
+      track.onended = () => {
+        if (stream.current === camera) {
+          stop();
+          say("Камера отключилась. Включите её снова.");
+        }
+      };
+      say(prompt);
+    } catch (error) {
       stop();
       say(
-        "Нет доступа к камере. Разрешите доступ в Safari или выберите снимок из галереи.",
+        error instanceof DOMException && error.name === "NotAllowedError"
+          ? "Разрешите доступ к камере в настройках браузера или выберите фотографию."
+          : "Нет доступа к камере. Разрешите доступ в Safari или выберите снимок из галереи.",
       );
+    } finally {
+      starting.current = false;
+      setOpening(false);
     }
+  }
+  async function light() {
+    const track = stream.current?.getVideoTracks()[0];
+    if (!track) return;
+    try {
+      await track.applyConstraints({
+        advanced: [{ torch: !torch } as MediaTrackConstraintSet],
+      });
+      setTorch(!torch);
+    } catch {
+      say("Браузер не смог включить подсветку.");
+    }
+  }
+  function switchMode(value: string) {
+    if (value === modeRef.current || opening) return;
+    if (frozen) pause();
+    if (live && !frozen) {
+      autoRef.current = true;
+      toggle(true);
+    }
+    barcode("");
+    edit("");
+    generation.current++;
+    cancelVisual.current?.();
+    visualWorker.current?.terminate();
+    visualWorker.current = undefined;
+    modeRef.current = value;
+    setMode(value);
+    mark(undefined);
+    last.current = [];
+    lastRead.current = 0;
+    say(
+      value === "package"
+        ? "Наведите камеру на название или артикул на упаковке."
+        : hasPhotos
+          ? "Поместите машинку в центр кадра. Сравню её с вашими фото из гаража."
+          : "Пока нет фото в гараже, покажите название на днище или упаковке.",
+    );
+  }
+  async function readVisual(
+    canvas: HTMLCanvasElement,
+    scan: number,
+    loop: boolean,
+    continuous: boolean,
+  ) {
+    const references = s.items
+      .filter((i) => i.pic && find(i.car))
+      .map((i) => ({ id: i.car, photo: i.pic! }));
+    if (!references.length) {
+      say(
+        "Для машинки без упаковки сначала сохраните модель в «Мой гараж» и добавьте её фото. Лучше сделать снимок сбоку на однотонном фоне.",
+      );
+      toggle(false);
+      autoRef.current = false;
+      return;
+    }
+    const fresh = !visualWorker.current;
+    let pending = false,
+      offline = false;
+    visualWorker.current ??= new Worker(
+      new URL("./vision/worker.ts", import.meta.url),
+      { type: "module" },
+    );
+    const w = visualWorker.current;
+    const matches = await new Promise<VisualMatch[]>((resolve, reject) => {
+      const finish = (matches: VisualMatch[], error?: Error) => {
+        clearTimeout(timeout);
+        w.onmessage = null;
+        w.onerror = null;
+        cancelVisual.current = undefined;
+        if (error) {
+          w.terminate();
+          visualWorker.current = undefined;
+          reject(error);
+        } else resolve(matches);
+      };
+      const timeout = setTimeout(
+        () =>
+          finish(
+            [],
+            Error(
+              "Загрузка или сравнение заняли слишком много времени. Проверьте интернет или попробуйте меньше фото в гараже.",
+            ),
+          ),
+        180000,
+      );
+      cancelVisual.current = () => finish([]);
+      w.onmessage = ({ data }) => {
+        if (scan !== generation.current || ended.current) {
+          finish([]);
+          return;
+        }
+        if (data.status) say(data.status);
+        if (data.error) finish([], Error(data.error));
+        if (data.matches) {
+          pending = !!data.pending;
+          offline = !!data.offline;
+          finish(data.matches);
+        }
+      };
+      w.onerror = () =>
+        finish(
+          [],
+          Error(
+            "Визуальное сравнение недоступно в этом браузере. Попробуйте режим упаковки.",
+          ),
+        );
+      w.postMessage({
+        photo: canvas.toDataURL("image/jpeg", 0.85),
+        live: continuous,
+        references: fresh ? references : undefined,
+      });
+    });
+    cancelVisual.current = undefined;
+    if (scan !== generation.current || ended.current) return;
+    if (pending || offline) {
+      say(
+        offline
+          ? "Быстрый поиск по фото работает. Для уточнения нужна сеть."
+          : "Сравниваю с фото из гаража…",
+      );
+      return;
+    }
+    const items = matches.map((m) => find(m.id)).filter(Boolean) as Car[];
+    const partial = matches.some((m) => m.partial);
+    if (loop && !items.length && !autoRef.current) mark(undefined);
+    if (loop && items.length)
+      mark(
+        detection(canvas, [
+          {
+            group: items,
+            x: 0.5,
+            y: 0.5,
+            kind: matches[0].partial ? "fragment" : "visual",
+          },
+        ]),
+      );
+    if (items.length) collect([{ key: "Визуально похожие", items, partial }]);
+    say(
+      items.length && partial
+        ? "Есть сходство по фрагменту фото. Сверьте предложенные модели: по половине кузова точный выпуск может быть неразличим."
+        : items.length
+          ? "Визуально похожие модели из гаража. Сверьте кузов и окраску: это предположение, а не точное определение выпуска."
+          : "Уверенного сходства с личными фото нет. Измените ракурс или добавьте фото этой модели в гараж.",
+    );
   }
   function collect(r: Result[]) {
     for (const g of r.slice().reverse()) {
@@ -159,85 +445,146 @@ export function Scanner({
     }
     view(c);
   }
-  async function read(canvas: HTMLCanvasElement, loop = false) {
+  async function read(
+    canvas: HTMLCanvasElement,
+    loop = false,
+    overlay = false,
+  ) {
     const scan = generation.current;
     const sig = signature(canvas);
-    if (loop && last.current.length && distance(last.current, sig) < 8) return;
+    if (
+      loop &&
+      last.current.length &&
+      distance(last.current, sig) < 8 &&
+      Date.now() - lastRead.current < (match ? 1600 : 350)
+    )
+      return;
     last.current = sig;
-    if (loop) mark([]);
-    say("Читаю упаковку…");
-    const { BrowserMultiFormatOneDReader } = await import("@zxing/browser");
-    let bar = "";
-    try {
-      bar = new BrowserMultiFormatOneDReader()
-        .decodeFromCanvas(canvas)
-        .getText();
-    } catch {}
-    barcode(bar);
-    const { data } = await (
-      await ocr()
-    ).recognize(canvas, {}, loop ? { blocks: true } : undefined);
+    lastRead.current = Date.now();
+    if (modeRef.current === "car" && hasPhotos) {
+      await readVisual(canvas, scan, loop || overlay, loop);
+      return;
+    }
+    if (!match) say("Читаю надписи…");
+    const getBar = async () => {
+      const { BrowserMultiFormatOneDReader } = await import("@zxing/browser");
+      let bar = "";
+      try {
+        bar = new BrowserMultiFormatOneDReader()
+          .decodeFromCanvas(canvas)
+          .getText();
+      } catch {}
+      return bar;
+    };
+    const reader = await ocr();
     if (ended.current || scan !== generation.current) return;
+    const output = { text: true, blocks: true };
+    const db = all();
+    const focused = async () => {
+      const { band, top, height } = labelBand(canvas);
+      const options = {
+        rectangle: { left: 0, top: 0, width: band.width, height: band.height },
+        tessedit_pageseg_mode: "6",
+      };
+      const { data } = await reader.recognize(band, options, output);
+      return {
+        data,
+        hits: recognize(data.text, db),
+        source: band,
+        offset: top / canvas.height,
+        extent: height / canvas.height,
+      };
+    };
+    const full = async () => {
+      const { data } = await reader.recognize(canvas, {}, output);
+      return {
+        data,
+        hits: recognize(data.text, db),
+        source: canvas,
+        offset: 0,
+        extent: 1,
+      };
+    };
+    let readout = await (loop ? focused() : full());
+    if (ended.current || scan !== generation.current) return;
+    if (!readout.hits.length) {
+      const retry = await (loop ? full() : focused());
+      if (ended.current || scan !== generation.current) return;
+      if (retry.hits.length || !readout.data.text.trim()) readout = retry;
+    }
+    const { data, hits, source, offset, extent } = readout;
+    // Do not replace a tracked card on a single contradictory OCR reading.
+    const current = match?.targets[0]?.group[0]?.id;
+    const candidate = hits[0]?.[0]?.id;
+    if (
+      loop &&
+      current &&
+      candidate &&
+      candidate !== current &&
+      candidate !== challenger.current
+    ) {
+      challenger.current = candidate;
+      last.current = [];
+      return;
+    }
+    challenger.current = "";
+    const bar = loop && hits.length ? "" : await getBar();
+    if (ended.current || scan !== generation.current) return;
+    barcode(bar);
     const text = data.text.trim();
-    edit(text.replace(/\s+/g, " ").slice(0, 300));
-    const results = recognize(text, all()).map((items) => ({
+    if (!loop || hits.length || (!match && text))
+      edit(text.replace(/\s+/g, " ").slice(0, 300));
+    const results = hits.map((items) => ({
       items,
       key: items[0].id,
       code: bar,
     }));
-    if (loop) {
-      const locations: Marker[] = [];
+    const remembered = (s.codes[bar] || []).map(find).filter(Boolean) as Car[];
+    if (loop || overlay) {
+      const locations: Target[] = [];
+      const candidates = results.flatMap((result) => result.items);
+      const byId = new Map(
+        results.flatMap((result) =>
+          result.items.map((c) => [c.id, result.items] as const),
+        ),
+      );
       const seen = new Set<string>();
       for (const block of data.blocks ?? [])
         for (const para of block.paragraphs)
           for (const line of para.lines) {
-            if (line.confidence < 45 || locations.length >= 5) continue;
-            const group = recognize(
-              line.text,
-              results.flatMap((result) => result.items),
-            )[0];
+            if (!candidates.length || locations.length >= 5) continue;
+            const first = recognize(line.text, candidates)[0]?.[0];
+            const group = first && byId.get(first.id);
             if (!group?.length || seen.has(group[0].id)) continue;
             seen.add(group[0].id);
             locations.push({
               group,
-              x: (line.bbox.x0 + line.bbox.x1) / (2 * canvas.width),
-              y: line.bbox.y0 / canvas.height,
+              x: (line.bbox.x0 + line.bbox.x1) / (2 * source.width),
+              y:
+                offset +
+                (extent * (line.bbox.y0 + line.bbox.y1)) / (2 * source.height),
+              kind: "label",
             });
           }
-      mark(locations);
+      if (!locations.length && (results.length || remembered.length))
+        locations.push({
+          group: results[0]?.items ?? remembered,
+          x: 0.5,
+          y: 0.5,
+          kind: results.length ? "label" : "barcode",
+        });
+      locations.sort(
+        (a, b) =>
+          results.findIndex((r) => r.items === a.group) -
+          results.findIndex((r) => r.items === b.group),
+      );
+      if (locations.length) mark(detection(canvas, locations));
+      else if (!loop) mark(undefined);
     }
-    const remembered = (s.codes[bar] || []).map(find).filter(Boolean) as Car[];
     if (remembered.length)
       results.push({ key: bar, items: remembered, code: bar });
-    if (!results.length && s.items.some((i) => i.pic)) {
-      const photos = await Promise.all(
-        s.items
-          .filter((x) => x.pic)
-          .slice(0, 80)
-          .map(async (i) => {
-            try {
-              let im = new Image();
-              im.src = i.pic!;
-              await im.decode();
-              return {
-                c: find(i.car)!,
-                d: distance(sig, signature(frame(im))),
-              };
-            } catch {
-              return null;
-            }
-          }),
-      );
-      const similar = photos
-        .filter((x) => x && x.d < 36)
-        .sort((a, b) => a!.d - b!.d)
-        .slice(0, 4)
-        .map((x) => x!.c);
-      if (similar.length)
-        results.push({ key: "Похожие фото", items: similar, code: bar });
-    }
     if (ended.current || scan !== generation.current) return;
-    collect(results);
+    if (results.length) collect(results);
     say(
       results.length
         ? "Возможные совпадения. Сверьте цвет, год и артикул."
@@ -247,22 +594,37 @@ export function Scanner({
     );
   }
   async function run(files?: File[], loop = false) {
-    if (running.current) return;
+    if (running.current || ended.current || (loop && !autoRef.current)) return;
+    const scan = generation.current;
+    if (
+      !files &&
+      (!video.current ||
+        video.current.readyState < 2 ||
+        !video.current.clientWidth)
+    )
+      return;
     running.current = true;
     load(true);
     try {
       if (files) {
+        mark(undefined);
         for (const f of files.slice(0, 10)) {
-          if (ended.current) break;
-          await read(await fromFile(f));
+          if (ended.current || scan !== generation.current) break;
+          const canvas = await fromFile(f);
+          if (ended.current || scan !== generation.current) break;
+          await read(canvas);
         }
-      } else await read(frame(video.current!, loop), loop);
-    } catch {
+      } else await read(frame(video.current!, loop, visual), loop, live);
+    } catch (error) {
+      if (ended.current || scan !== generation.current) return;
       last.current = [];
       say(
-        "Не удалось обработать кадр. Проверьте подключение при первой загрузке или используйте поиск.",
+        modeRef.current === "car" && error instanceof Error
+          ? error.message
+          : "Не удалось обработать кадр. Проверьте подключение при первой загрузке или используйте поиск.",
       );
       toggle(false);
+      autoRef.current = false;
     } finally {
       running.current = false;
       load(false);
@@ -270,9 +632,16 @@ export function Scanner({
   }
   useEffect(() => {
     if (!live || !auto) return;
-    const id = setInterval(() => run(undefined, true), 1550);
+    void run(undefined, true);
+    const id = setInterval(() => run(undefined, true), visual ? 260 : 380);
     return () => clearInterval(id);
-  }, [auto, live]);
+  }, [auto, live, mode, !!match]);
+  const visual = mode === "car" && hasPhotos;
+  const prompt = visual
+    ? "Поместите машинку в рамку"
+    : mode === "car"
+      ? "Нет фото в гараже. Покажите надпись на днище"
+      : "Наведите на название или артикул";
   return (
     <>
       <div class="row heading">
@@ -286,92 +655,155 @@ export function Scanner({
           </button>
         )}
       </div>
+      <div class="scan-modes" role="group" aria-label="Способ распознавания">
+        <button
+          aria-pressed={mode === "package"}
+          disabled={opening}
+          onClick={() => switchMode("package")}
+        >
+          Упаковка
+        </button>
+        <button
+          aria-pressed={mode === "car"}
+          disabled={opening}
+          onClick={() => switchMode("car")}
+        >
+          Без упаковки · по фото
+        </button>
+      </div>
       <div class={"camera " + (live ? "live" : "")}>
-        <div class="scan-preview" style={{ "--video-ratio": ratio }}>
-          <video
-            ref={video}
-            playsInline
-            muted
-            autoPlay
-            onResize={() => {
-              const v = video.current;
-              if (v?.videoHeight) setRatio(v.videoWidth / v.videoHeight);
-            }}
-          />
-          {live &&
-            auto &&
-            markers.map(({ group, x, y }) => {
-              const car = group[0],
-                e = estimates.get(car.id);
-              const local = market(
-                prices(),
-                car.id,
-                "В упаковке",
-                s.settings.city,
-              );
-              const value =
-                local.median && !local.stale
-                  ? rub(local.median) + " · РФ"
-                  : e
-                    ? (e.grade >= 2 ? "≈ " : "") + rounded(e.amount) + " · США"
-                    : "Нет оценки";
-              return (
+        <video ref={video} playsInline muted autoPlay disablePictureInPicture />
+        {live && (
+          <>
+            <div class="scan-tools">
+              <span class="scan-live-status">
+                <i />
+                {opening
+                  ? "Открываю камеру…"
+                  : frozen
+                    ? "Пауза"
+                    : match
+                      ? "Найдено"
+                      : auto
+                        ? "3D · Ищу модель"
+                        : "Сканирование остановлено"}
+              </span>
+              {hasTorch && (
                 <button
-                  key={car.id}
-                  class="scan-overlay"
-                  type="button"
-                  style={{
-                    left: Math.min(78, Math.max(22, x * 100)) + "%",
-                    top: Math.min(85, Math.max(2, y * 100)) + "%",
-                  }}
-                  onClick={() =>
-                    group.length === 1 ? view(car) : search(car.name)
+                  aria-pressed={torch}
+                  aria-label={
+                    torch ? "Выключить подсветку" : "Включить подсветку"
                   }
+                  onClick={light}
                 >
-                  {group.length === 1 && images[car.id] && (
-                    <img alt="" src={photoUrl(images[car.id])} />
-                  )}
-                  <span>
-                    <b>{car.name}</b>
-                    <small>
-                      {group.length === 1 ? value : "Уточнить выпуск"}
-                    </small>
-                  </span>
+                  {torch ? <ZapOff size={19} /> : <Zap size={19} />}
                 </button>
-              );
-            })}
-        </div>
+              )}
+              <button
+                disabled={opening}
+                aria-label={
+                  frozen ? "Продолжить сканирование" : "Остановить кадр"
+                }
+                onClick={pause}
+              >
+                {frozen ? <Play size={19} /> : <Pause size={19} />}
+              </button>
+            </div>
+            {match && video.current ? (
+              <CameraResult
+                loose={mode === "car"}
+                match={match}
+                video={video.current}
+                paused={frozen}
+                clear={() => {
+                  mark(undefined);
+                  say(prompt);
+                }}
+                view={view}
+                Picture={Picture}
+              />
+            ) : (
+              <>
+                <div
+                  class={
+                    "aim " + (visual ? "wide " : "") + (auto ? "active" : "")
+                  }
+                  aria-hidden="true"
+                >
+                  <div class="scan-volume">
+                    <div class="scan-plane" />
+                    <div class="scan-plane rear" />
+                    <div class="scan-sweep" />
+                    <i />
+                    <i />
+                    <i />
+                    <i />
+                  </div>
+                </div>
+                <span class="scan-hint">
+                  {frozen
+                    ? "Кадр остановлен"
+                    : !auto && !opening
+                      ? msg
+                      : visual && loading
+                        ? msg
+                        : prompt}
+                </span>
+              </>
+            )}
+          </>
+        )}
         {!live && (
           <>
             <ScanLine size={60} strokeWidth={1.4} />
-            <button class="primary" onClick={start}>
+            <button
+              class="primary"
+              disabled={opening || loading}
+              onClick={start}
+            >
               <Camera size={19} />
-              Включить камеру
+              {opening ? "Открываю камеру…" : "Включить камеру"}
             </button>
           </>
-        )}{" "}
-        {live && <i />}
+        )}
       </div>
       <div class="box">
-        <p role="status">{msg}</p>
+        <p role="status">
+          {live && match && auto
+            ? "Нажмите на карточку, чтобы открыть выпуск. Пауза остановит кадр."
+            : msg}
+        </p>
         {live && (
           <>
-            <button class="primary" disabled={loading} onClick={() => run()}>
-              {loading ? "Обработка…" : "Проверить кадр"}
+            {!opening && (frozen || !auto) ? (
+              <button
+                class="primary"
+                onClick={() => {
+                  if (frozen) pause();
+                  else {
+                    autoRef.current = true;
+                    toggle(true);
+                    last.current = [];
+                  }
+                }}
+              >
+                <Play size={18} />
+                Продолжить сканирование
+              </button>
+            ) : null}
+            <button
+              class="soft"
+              disabled={loading || opening}
+              onClick={() => run()}
+            >
+              <ScanLine size={18} />
+              Проверить кадр
             </button>
-            <label class="inline">
-              <input
-                type="checkbox"
-                checked={auto}
-                onChange={() => toggle(!auto)}
-              />
-              Автоматически при смене кадра
-            </label>
           </>
         )}
         <label class="soft file">
           <Images size={18} />
-          {loading ? "Читаю снимок…" : "Выбрать фотографии"}
+          {loading && !live ? "Читаю снимок…" : "Выбрать фотографии"}
           <input
             type="file"
             accept="image/*"
@@ -380,13 +812,20 @@ export function Scanner({
             onChange={(e) => {
               let files = Array.from(e.currentTarget.files || []);
               e.currentTarget.value = "";
-              if (files.length) void run(files);
+              if (files.length) {
+                if (live) stop();
+                void run(files);
+              }
             }}
           />
         </label>
         <small>
-          До 10 фото за раз. Можно снять несколько упаковок с читаемыми
-          названиями. Снимки остаются на устройстве.
+          {mode === "package"
+            ? "До 10 фото за раз. Можно снять несколько упаковок с читаемыми названиями."
+            : hasPhotos
+              ? "Сначала проверяем сходство с вашими фото. Для сложных кадров загрузится модель распознавания."
+              : "Для поиска по кузову добавьте фотографию машинки в «Мой гараж»."}{" "}
+          Снимки остаются на устройстве.
         </small>
         {code && <small>Штрихкод {code} · может быть общим для серии</small>}
         <div class="search">
@@ -395,6 +834,9 @@ export function Scanner({
             aria-label="Название или код"
             placeholder="Название или артикул"
             value={words}
+            onFocus={() => {
+              if (live && auto) pause();
+            }}
             onInput={(e) => edit(e.currentTarget.value)}
           />
           <button
@@ -416,6 +858,7 @@ export function Scanner({
             <button
               class="text"
               onClick={() => {
+                mark(undefined);
                 previous.clear();
                 set([]);
                 last.current = [];
@@ -436,8 +879,12 @@ export function Scanner({
           </label>
           {groups.map((g) => (
             <div class="box" key={g.key}>
-              {g.key === "Похожие фото" && (
-                <small>Похожее фото из гаража · проверьте вручную</small>
+              {g.key === "Визуально похожие" && (
+                <small>
+                  {g.partial
+                    ? "Сходство по фрагменту фото · проверьте варианты"
+                    : "Сходство с личным фото · проверьте модель и выпуск вручную"}
+                </small>
               )}
               {g.items.slice(0, more === g.key ? 60 : 3).map((c) => {
                 const e = estimates.get(c.id);

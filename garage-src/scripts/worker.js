@@ -6,7 +6,9 @@ self.addEventListener("install", (event) =>
     (async () => {
       const store = await caches.open(cacheName);
       await store.addAll(
-        assets.map((x) => new Request(new URL(x, root), { cache: "reload" })),
+        assets
+          .filter((x) => !x.endsWith(".wasm") && !x.includes("/deep-"))
+          .map((x) => new Request(new URL(x, root), { cache: "reload" })),
       );
       await self.skipWaiting();
     })(),
@@ -48,7 +50,18 @@ self.addEventListener("fetch", (event) => {
         const store = await caches.open(cacheName);
         const key =
           req.mode === "navigate" ? new URL("index.html", root).href : req.url;
-        return (await store.match(key)) || fetch(req);
+        const hit = await store.match(key);
+        if (hit) return hit;
+        const response = await fetch(req);
+        if (
+          response.ok &&
+          (u.pathname.endsWith(".wasm") || u.pathname.includes("/deep-"))
+        ) {
+          try {
+            await store.put(key, response.clone());
+          } catch {}
+        }
+        return response;
       })(),
     );
   } else if (

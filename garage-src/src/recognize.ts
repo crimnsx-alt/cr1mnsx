@@ -55,12 +55,23 @@ export function recognize(text: string, db: Car[]) {
         const exact =
           (clean.includes(n) && n.length >= 5) ||
           n.replace(/ /g, "") === clean.replace(/ /g, "");
+        // The beginning/end of a name may be outside the camera frame.
+        // Match a substantial contiguous fragment, preserving all close variants.
+        // Partial product codes are intentionally not completed or guessed.
+        const fragment =
+          n.includes(clean) &&
+          clean.replace(/ /g, "").length >= 6 &&
+          (common > 0 ||
+            (clean.includes(" ") &&
+              clean.split(" ").every((t) => t.length >= 3)));
         score = exact
           ? 2 + n.length / 100
-          : common >= 2 ||
-              (common === 1 && clean.length >= 6 && n.includes(clean))
-            ? (common * 2) / (parts.length + query.size)
-            : 0;
+          : fragment
+            ? 1.2 + (0.1 * clean.length) / n.length
+            : common >= 2 ||
+                (common === 1 && clean.length >= 6 && n.includes(clean))
+              ? (common * 2) / (parts.length + query.size)
+              : 0;
         scores.set(n, score);
       }
       if (score >= 0.42) results.push({ c, n, score });
@@ -78,7 +89,7 @@ export function recognize(text: string, db: Car[]) {
   }
   return groups.slice(0, 10);
 }
-export function signature(frame: HTMLCanvasElement) {
+export function signature(frame: CanvasImageSource) {
   const small = document.createElement("canvas");
   small.width = 24;
   small.height = 16;
