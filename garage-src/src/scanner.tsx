@@ -36,6 +36,7 @@ export function ocr() {
   return worker;
 }
 type Result = { key: string; items: Car[]; code?: string };
+type Marker = { group: Car[]; x: number; y: number };
 function frame(img: HTMLVideoElement | HTMLImageElement, live = false) {
   const w = img instanceof HTMLVideoElement ? img.videoWidth : img.naturalWidth,
     h = img instanceof HTMLVideoElement ? img.videoHeight : img.naturalHeight;
@@ -72,7 +73,10 @@ export function Scanner({
     stream = useRef<MediaStream>(),
     running = useRef(false),
     ended = useRef(false),
+    generation = useRef(0),
     last = useRef<number[]>([]);
+  const [markers, mark] = useState<Marker[]>([]),
+    [ratio, setRatio] = useState(1);
   const [live, setLive] = useState(false),
     [auto, toggle] = useState(false),
     [loading, load] = useState(false),
@@ -85,6 +89,8 @@ export function Scanner({
     [buy, price] = useState(""),
     [more, expand] = useState("");
   function stop() {
+    generation.current++;
+    mark([]);
     stream.current?.getTracks().forEach((t) => t.stop());
     stream.current = undefined;
     setLive(false);
@@ -121,7 +127,9 @@ export function Scanner({
       video.current!.srcObject = camera;
       await video.current!.play();
       setLive(true);
-      say("Держите текст ровно. Для серии снимков включите авторежим.");
+      toggle(true);
+      setRatio(video.current!.videoWidth / video.current!.videoHeight || 1);
+      say("Наведите камеру на название или артикул.");
       ocr().catch(() => {});
     } catch {
       stop();
@@ -152,9 +160,11 @@ export function Scanner({
     view(c);
   }
   async function read(canvas: HTMLCanvasElement, loop = false) {
+    const scan = generation.current;
     const sig = signature(canvas);
     if (loop && last.current.length && distance(last.current, sig) < 8) return;
     last.current = sig;
+    if (loop) mark([]);
     say("Читаю упаковку…");
     const { BrowserMultiFormatOneDReader } = await import("@zxing/browser");
     let bar = "";
@@ -164,8 +174,10 @@ export function Scanner({
         .getText();
     } catch {}
     barcode(bar);
-    const { data } = await (await ocr()).recognize(canvas);
-    if (ended.current) return;
+    const { data } = await (
+      await ocr()
+    ).recognize(canvas, {}, loop ? { blocks: true } : undefined);
+    if (ended.current || scan !== generation.current) return;
     const text = data.text.trim();
     edit(text.replace(/\s+/g, " ").slice(0, 300));
     const results = recognize(text, all()).map((items) => ({
@@ -173,6 +185,27 @@ export function Scanner({
       key: items[0].id,
       code: bar,
     }));
+    if (loop) {
+      const locations: Marker[] = [];
+      const seen = new Set<string>();
+      for (const block of data.blocks ?? [])
+        for (const para of block.paragraphs)
+          for (const line of para.lines) {
+            if (line.confidence < 45 || locations.length >= 5) continue;
+            const group = recognize(
+              line.text,
+              results.flatMap((result) => result.items),
+            )[0];
+            if (!group?.length || seen.has(group[0].id)) continue;
+            seen.add(group[0].id);
+            locations.push({
+              group,
+              x: (line.bbox.x0 + line.bbox.x1) / (2 * canvas.width),
+              y: line.bbox.y0 / canvas.height,
+            });
+          }
+      mark(locations);
+    }
     const remembered = (s.codes[bar] || []).map(find).filter(Boolean) as Car[];
     if (remembered.length)
       results.push({ key: bar, items: remembered, code: bar });
@@ -203,7 +236,7 @@ export function Scanner({
       if (similar.length)
         results.push({ key: "Похожие фото", items: similar, code: bar });
     }
-    if (ended.current) return;
+    if (ended.current || scan !== generation.current) return;
     collect(results);
     say(
       results.length
@@ -254,7 +287,60 @@ export function Scanner({
         )}
       </div>
       <div class={"camera " + (live ? "live" : "")}>
-        <video ref={video} playsInline muted autoPlay />
+        <div class="scan-preview" style={{ "--video-ratio": ratio }}>
+          <video
+            ref={video}
+            playsInline
+            muted
+            autoPlay
+            onResize={() => {
+              const v = video.current;
+              if (v?.videoHeight) setRatio(v.videoWidth / v.videoHeight);
+            }}
+          />
+          {live &&
+            auto &&
+            markers.map(({ group, x, y }) => {
+              const car = group[0],
+                e = estimates.get(car.id);
+              const local = market(
+                prices(),
+                car.id,
+                "В упаковке",
+                s.settings.city,
+              );
+              const value =
+                local.median && !local.stale
+                  ? rub(local.median) + " · РФ"
+                  : e
+                    ? (e.grade >= 2 ? "≈ " : "") + rounded(e.amount) + " · США"
+                    : "Нет оценки";
+              return (
+                <button
+                  key={car.id}
+                  class="scan-overlay"
+                  type="button"
+                  style={{
+                    left: Math.min(78, Math.max(22, x * 100)) + "%",
+                    top: Math.min(85, Math.max(2, y * 100)) + "%",
+                  }}
+                  onClick={() =>
+                    group.length === 1 ? view(car) : search(car.name)
+                  }
+                >
+                  {group.length === 1 && images[car.id] && (
+                    <img alt="" src={photoUrl(images[car.id])} />
+                  )}
+                  <span>
+                    <b>{car.name}</b>
+                    <small>
+                      {group.length === 1 ? value : "Уточнить выпуск"}
+                    </small>
+                  </span>
+                </button>
+              );
+            })}
+        </div>
         {!live && (
           <>
             <ScanLine size={60} strokeWidth={1.4} />

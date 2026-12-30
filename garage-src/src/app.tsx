@@ -1816,6 +1816,7 @@ function Garage() {
           </button>
         }
       />
+      <button class="soft wide" onClick={() => go("community")}>Аккаунт и рейтинг</button>
       <div class="stats">
         <div>
           <small>В гараже</small>
@@ -2331,6 +2332,8 @@ function App() {
             <Mini c={x!} action={() => view(x!)} />
           ))}
       </>
+    ) : page === "community" ? (
+      <><Head title="Аккаунт и рейтинг" /><Community /></>
     ) : page === "settings" ? (
       <SettingsPage />
     ) : page === "new" ? (
@@ -2610,3 +2613,4 @@ function Profile({ c }: { c: Car }) {
     </div>
   );
 }
+import { Community } from "./community";

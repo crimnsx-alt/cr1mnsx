@@ -851,6 +851,37 @@ dialog::backdrop {
 .live video {
   display: block;
 }
+.scan-preview { display: none; }
+.live .scan-preview {
+  display: block;
+  position: relative;
+  width: min(100%, calc(min(50dvh, 520px) * var(--video-ratio)));
+  aspect-ratio: var(--video-ratio);
+}
+.scan-overlay {
+  position: absolute;
+  transform: translateX(-50%);
+  z-index: 1;
+  width: max-content;
+  max-width: 44%;
+  min-height: 44px;
+  padding: 5px 8px;
+  gap: 5px;
+  text-align: left;
+  border: 1px solid #fff9;
+  border-radius: 9px;
+  background: #17191fee;
+  color: white;
+  font-size: 11px;
+}
+.scan-overlay:active { transform: translateX(-50%); }
+.scan-overlay b, .scan-overlay small { display: block; color: inherit; }
+.scan-overlay img { width: 35px; height: 28px; object-fit: contain; border-radius: 4px; background: white; }
+.community-person { display:flex; align-items:center; gap:12px; }
+.community-avatar { flex:none; width:40px; height:40px; border-radius:50%; object-fit:cover; background:var(--line); display:grid; place-items:center; }
+.community-rank { margin:0; padding-left:25px; }
+.community-rank li { padding:7px 0; }
+.community-rank b { margin-left:auto; }
 .result {
   display: flex;
   flex-direction: column;
