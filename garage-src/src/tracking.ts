@@ -100,3 +100,64 @@ export function tracker(source: Uint8Array, point: Point) {
     return { x: point.x + (px - x) / side, y: point.y + (py - y) / side };
   };
 }
+
+// A brief glare or a missed OCR pass must not remove a price from a stationary car.
+export const holdMs = 2800;
+export function trackPoint(source: Uint8Array, origin: Point, now: number) {
+  const follow = tracker(source, origin);
+  let first = true;
+  const track = {
+    point: origin,
+    seen: now,
+    lost: false,
+    update(frame: Uint8Array, time: number) {
+      const next = follow?.(frame, first ? 22 : 10);
+      first = false;
+      if (next && next.x >= 0 && next.x <= 1 && next.y >= 0 && next.y <= 1) {
+        track.point = next;
+        track.seen = time;
+      }
+      track.lost = time - track.seen > 500;
+      return time - track.seen <= holdMs;
+    },
+  };
+  return track;
+}
+
+export function pricePositions(
+  points: Point[],
+  width: number,
+  height: number,
+  top: number,
+  bottom: number,
+) {
+  const boxes: Point[] = [];
+  for (const p of points) {
+    const x = Math.min(width - 62, Math.max(62, p.x * width));
+    const y = p.y * height;
+    let best = { x, y: top },
+      cost = Infinity;
+    for (const dy of [-40, 40, -90, 90, -140, 140]) {
+      for (const dx of [0, 114, -114]) {
+        const v = {
+          x: Math.min(width - 62, Math.max(62, x + dx)),
+          y: Math.max(top, Math.min(height - bottom, y + dy)),
+        };
+        const overlap = boxes.filter(
+          (b) => Math.abs(b.x - v.x) < 114 && Math.abs(b.y - v.y) < 47,
+        ).length;
+        const d =
+          overlap * 10000 +
+          Math.abs(v.y - y - dy) +
+          Math.abs(dy) +
+          Math.abs(dx);
+        if (d < cost) {
+          best = v;
+          cost = d;
+        }
+      }
+    }
+    boxes.push(best);
+  }
+  return boxes;
+}

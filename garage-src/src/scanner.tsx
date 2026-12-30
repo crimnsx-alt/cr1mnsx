@@ -5,13 +5,17 @@ import {
   type Target,
   type PhotoComponent,
 } from "./camera-result";
+import { enlargeLabels } from "./label-strips";
 import { paintVideo, visibleRect } from "./tracking";
 
 import { estimates, images } from "./store";
 import { rounded, gradeLabel, usable, photoUrl } from "./guide";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   Camera,
+  Package,
+  CarFront,
+  History,
   Images,
   ScanLine,
   ChevronLeft,
@@ -23,7 +27,7 @@ import {
   Search,
 } from "lucide-preact";
 import { state as s, save, all, find, prices } from "./store";
-import { market, rub, profit, type Car } from "./domain";
+import { norm, market, rub, profit, type Car } from "./domain";
 import { recognize, signature, distance } from "./recognize";
 import type { Worker as OCRWorker } from "tesseract.js";
 import type { VisualMatch } from "./vision/matches";
@@ -66,7 +70,7 @@ function frame(
   const canvas = document.createElement("canvas"),
     scale = Math.min(
       1.6,
-      (live ? (photo ? 512 : 1200) : 1900) / Math.max(w, h),
+      (live ? (photo ? 512 : 1560) : 1900) / Math.max(w, h),
     );
   canvas.width = Math.round(w * scale);
   canvas.height = Math.round(h * scale);
@@ -133,6 +137,8 @@ export function Scanner({
   search: (q: string) => void;
   back: () => void;
 }) {
+  const db = useMemo(() => all(), [s.custom]);
+  const passes = useRef(0);
   const video = useRef<HTMLVideoElement>(null),
     stream = useRef<MediaStream>(),
     running = useRef(false),
@@ -157,7 +163,6 @@ export function Scanner({
     const v = video.current;
     if (!v || !stream.current) return;
     if (frozen) {
-      mark(undefined);
       last.current = [];
       v.play()
         .then(() => {
@@ -188,12 +193,14 @@ export function Scanner({
     [msg, say] = useState(
       "Наведите камеру на название или артикул на обороте упаковки.",
     ),
-    [groups, set] = useState<Result[]>([...previous.values()]),
+    [groups, set] = useState<Result[]>([...previous.values()].reverse()),
     [words, edit] = useState(""),
     [code, barcode] = useState(""),
     [buy, price] = useState(""),
     [more, expand] = useState("");
   function stop() {
+    passes.current = 0;
+    challenger.current = "";
     generation.current++;
     cancelVisual.current?.();
     visualWorker.current?.terminate();
@@ -300,6 +307,8 @@ export function Scanner({
     }
     barcode("");
     edit("");
+    passes.current = 0;
+    challenger.current = "";
     generation.current++;
     cancelVisual.current?.();
     visualWorker.current?.terminate();
@@ -403,7 +412,7 @@ export function Scanner({
     }
     const items = matches.map((m) => find(m.id)).filter(Boolean) as Car[];
     const partial = matches.some((m) => m.partial);
-    if (loop && !items.length && !autoRef.current) mark(undefined);
+
     if (loop && items.length)
       mark(
         detection(canvas, [
@@ -479,40 +488,63 @@ export function Scanner({
     const reader = await ocr();
     if (ended.current || scan !== generation.current) return;
     const output = { text: true, blocks: true };
-    const db = all();
-    const focused = async () => {
-      const { band, top, height } = labelBand(canvas);
+
+    const analyze = async (
+      source: HTMLCanvasElement,
+      locate: (x: number, y: number) => { x: number; y: number },
+      dense = false,
+    ) => {
       const options = {
-        rectangle: { left: 0, top: 0, width: band.width, height: band.height },
-        tessedit_pageseg_mode: "6",
+        rectangle: {
+          left: 0,
+          top: 0,
+          width: source.width,
+          height: source.height,
+        },
+        tessedit_pageseg_mode: dense ? "6" : "11",
       };
-      const { data } = await reader.recognize(band, options, output);
-      return {
-        data,
-        hits: recognize(data.text, db),
-        source: band,
-        offset: top / canvas.height,
-        extent: height / canvas.height,
-      };
+      const { data } = await reader.recognize(source, options, output);
+      return { data, hits: recognize(data.text, db), locate };
     };
-    const full = async () => {
-      const { data } = await reader.recognize(canvas, {}, output);
-      return {
-        data,
-        hits: recognize(data.text, db),
-        source: canvas,
-        offset: 0,
-        extent: 1,
-      };
+    const full = () =>
+      analyze(canvas, (x, y) => ({
+        x: x / canvas.width,
+        y: y / canvas.height,
+      }));
+    const focused = () => {
+      const { band, top, height } = labelBand(canvas);
+      return analyze(
+        band,
+        (x, y) => ({
+          x: x / band.width,
+          y: (top + (height * y) / band.height) / canvas.height,
+        }),
+        true,
+      );
     };
-    let readout = await (loop ? focused() : full());
-    if (ended.current || scan !== generation.current) return;
-    if (!readout.hits.length) {
-      const retry = await (loop ? full() : focused());
+    const detail = () => {
+      const labels = enlargeLabels(canvas);
+      if (labels) return analyze(labels.sheet, labels.locate, true);
+    };
+    // Alternate regions even on hits, otherwise one central label hides its neighbours.
+    const phase = passes.current++ % 3;
+    const steps = loop
+      ? phase === 0
+        ? [focused, detail]
+        : phase === 1
+          ? [detail, full]
+          : [full, focused]
+      : [full, detail, focused];
+    let readout: Awaited<ReturnType<typeof analyze>> | undefined;
+    for (const step of steps) {
+      const current = await step();
       if (ended.current || scan !== generation.current) return;
-      if (retry.hits.length || !readout.data.text.trim()) readout = retry;
+      if (!current) continue;
+      if (!readout || current.hits.length || !readout.data.text.trim())
+        readout = current;
+      if (current.hits.length) break;
     }
-    const { data, hits, source, offset, extent } = readout;
+    const { data, hits, locate } = readout!;
     // Do not replace a tracked card on a single contradictory OCR reading.
     const current = match?.targets[0]?.group[0]?.id;
     const candidate = hits[0]?.[0]?.id;
@@ -520,6 +552,8 @@ export function Scanner({
       loop &&
       current &&
       candidate &&
+      hits.length === 1 &&
+      !match?.targets.some((t) => t.group[0].id === candidate) &&
       candidate !== current &&
       candidate !== challenger.current
     ) {
@@ -528,7 +562,7 @@ export function Scanner({
       return;
     }
     challenger.current = "";
-    const bar = loop && hits.length ? "" : await getBar();
+    const bar = loop && (hits.length || phase !== 2) ? "" : await getBar();
     if (ended.current || scan !== generation.current) return;
     barcode(bar);
     const text = data.text.trim();
@@ -553,25 +587,36 @@ export function Scanner({
         for (const para of block.paragraphs)
           for (const line of para.lines) {
             if (!candidates.length || locations.length >= 5) continue;
-            const first = recognize(line.text, candidates)[0]?.[0];
-            const group = first && byId.get(first.id);
-            if (!group?.length || seen.has(group[0].id)) continue;
-            seen.add(group[0].id);
-            locations.push({
-              group,
-              x: (line.bbox.x0 + line.bbox.x1) / (2 * source.width),
-              y:
-                offset +
-                (extent * (line.bbox.y0 + line.bbox.y1)) / (2 * source.height),
-              kind: "label",
-            });
+            const lineHits = recognize(line.text, candidates);
+            for (const [first] of lineHits) {
+              const group = byId.get(first.id);
+              if (
+                !group?.length ||
+                seen.has(group[0].id) ||
+                locations.length >= 5
+              )
+                continue;
+              const word = line.words?.find(
+                (w) => first.sku && norm(w.text) === norm(first.sku),
+              );
+              const box = word?.bbox ?? line.bbox;
+              seen.add(group[0].id);
+              locations.push({
+                group,
+                ...locate((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2),
+                kind:
+                  word || norm(line.text) === norm(first.name)
+                    ? "label"
+                    : "uncertain",
+              });
+            }
           }
       if (!locations.length && (results.length || remembered.length))
         locations.push({
           group: results[0]?.items ?? remembered,
           x: 0.5,
           y: 0.5,
-          kind: results.length ? "label" : "barcode",
+          kind: results.length ? "uncertain" : "barcode",
         });
       locations.sort(
         (a, b) =>
@@ -579,7 +624,6 @@ export function Scanner({
           results.findIndex((r) => r.items === b.group),
       );
       if (locations.length) mark(detection(canvas, locations));
-      else if (!loop) mark(undefined);
     }
     if (remembered.length)
       results.push({ key: bar, items: remembered, code: bar });
@@ -635,60 +679,83 @@ export function Scanner({
     void run(undefined, true);
     const id = setInterval(() => run(undefined, true), visual ? 260 : 380);
     return () => clearInterval(id);
-  }, [auto, live, mode, !!match]);
+  }, [auto, live, mode, match?.targets[0]?.group[0]?.id]);
   const visual = mode === "car" && hasPhotos;
   const prompt = visual
     ? "Поместите машинку в рамку"
     : mode === "car"
       ? "Нет фото в гараже. Покажите надпись на днище"
       : "Наведите на название или артикул";
+  const modes = (
+    <div class="scan-modes" role="group" aria-label="Способ распознавания">
+      <button
+        aria-pressed={mode === "package"}
+        disabled={opening}
+        onClick={() => switchMode("package")}
+      >
+        <Package size={17} />
+        Упаковка
+      </button>
+      <button
+        aria-pressed={mode === "car"}
+        disabled={opening}
+        onClick={() => switchMode("car")}
+      >
+        <CarFront size={18} />
+        Без упаковки
+      </button>
+    </div>
+  );
+  const resume = () => {
+    if (frozen || auto) pause();
+    else {
+      autoRef.current = true;
+      toggle(true);
+      last.current = [];
+    }
+  };
   return (
-    <>
-      <div class="row heading">
-        <button class="icon" aria-label="Назад" onClick={back}>
-          <ChevronLeft />
-        </button>
-        <h1>Сканер</h1>
-        {live && (
-          <button class="icon" aria-label="Выключить камеру" onClick={stop}>
-            <X />
+    <section class="scanner">
+      {!live && (
+        <div class="row heading">
+          <button class="icon" aria-label="Назад" onClick={back}>
+            <ChevronLeft />
           </button>
-        )}
-      </div>
-      <div class="scan-modes" role="group" aria-label="Способ распознавания">
-        <button
-          aria-pressed={mode === "package"}
-          disabled={opening}
-          onClick={() => switchMode("package")}
-        >
-          Упаковка
-        </button>
-        <button
-          aria-pressed={mode === "car"}
-          disabled={opening}
-          onClick={() => switchMode("car")}
-        >
-          Без упаковки · по фото
-        </button>
-      </div>
-      <div class={"camera " + (live ? "live" : "")}>
+          <h1>Сканер</h1>
+          {!!groups.length && (
+            <button
+              class="scan-recent"
+              onClick={() =>
+                document.getElementById("scan-history")?.scrollIntoView()
+              }
+            >
+              <History size={17} />
+              {groups.length}
+            </button>
+          )}
+        </div>
+      )}
+      <div class={"camera " + (live ? "live" : "standby")}>
         <video ref={video} playsInline muted autoPlay disablePictureInPicture />
-        {live && (
+        {live ? (
           <>
             <div class="scan-tools">
-              <span class="scan-live-status">
+              <button aria-label="Выключить камеру" onClick={stop}>
+                <X size={21} />
+              </button>
+              <span class="scan-live-status" role="status">
                 <i />
                 {opening
-                  ? "Открываю камеру…"
+                  ? "Открываю…"
                   : frozen
                     ? "Пауза"
-                    : match
-                      ? "Найдено"
-                      : auto
-                        ? "3D · Ищу модель"
-                        : "Сканирование остановлено"}
+                    : !auto
+                      ? "Остановлено"
+                      : match
+                        ? "Есть совпадение"
+                        : "Ищу модель"}
               </span>
-              {hasTorch && (
+              {hasTorch ? (
                 <button
                   aria-pressed={torch}
                   aria-label={
@@ -698,16 +765,9 @@ export function Scanner({
                 >
                   {torch ? <ZapOff size={19} /> : <Zap size={19} />}
                 </button>
+              ) : (
+                <span />
               )}
-              <button
-                disabled={opening}
-                aria-label={
-                  frozen ? "Продолжить сканирование" : "Остановить кадр"
-                }
-                onClick={pause}
-              >
-                {frozen ? <Play size={19} /> : <Pause size={19} />}
-              </button>
             </div>
             {match && video.current ? (
               <CameraResult
@@ -745,222 +805,262 @@ export function Scanner({
                     ? "Кадр остановлен"
                     : !auto && !opening
                       ? msg
-                      : visual && loading
+                      : visual && msg.includes("Загружаю")
                         ? msg
                         : prompt}
                 </span>
               </>
             )}
+            <div class="scan-dock">
+              {modes}
+              <div class="scan-actions">
+                <button
+                  onClick={() => run()}
+                  disabled={opening || loading}
+                  aria-label="Проверить кадр"
+                >
+                  <ScanLine size={23} />
+                  Кадр
+                </button>
+                <button
+                  class="scan-pause"
+                  disabled={opening}
+                  aria-label={
+                    frozen || !auto
+                      ? "Продолжить сканирование"
+                      : "Остановить кадр"
+                  }
+                  onClick={resume}
+                >
+                  {frozen || !auto ? (
+                    <Play size={24} fill="currentColor" />
+                  ) : (
+                    <Pause size={23} fill="currentColor" />
+                  )}
+                </button>
+                <button
+                  onClick={() => {
+                    stop();
+                    requestAnimationFrame(() =>
+                      document.getElementById("scan-history")?.scrollIntoView(),
+                    );
+                  }}
+                  aria-label="Результаты за сеанс"
+                >
+                  <History size={23} />
+                  Найдено · {groups.length}
+                </button>
+              </div>
+            </div>
           </>
-        )}
-        {!live && (
+        ) : (
           <>
-            <ScanLine size={60} strokeWidth={1.4} />
-            <button
-              class="primary"
-              disabled={opening || loading}
-              onClick={start}
-            >
-              <Camera size={19} />
-              {opening ? "Открываю камеру…" : "Включить камеру"}
-            </button>
-          </>
-        )}
-      </div>
-      <div class="box">
-        <p role="status">
-          {live && match && auto
-            ? "Нажмите на карточку, чтобы открыть выпуск. Пауза остановит кадр."
-            : msg}
-        </p>
-        {live && (
-          <>
-            {!opening && (frozen || !auto) ? (
+            <div class="scan-art" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+              <i />
+              <span />
+            </div>
+            <div class="scan-intro">
+              {modes}
               <button
                 class="primary"
-                onClick={() => {
-                  if (frozen) pause();
-                  else {
-                    autoRef.current = true;
-                    toggle(true);
-                    last.current = [];
-                  }
-                }}
+                disabled={opening || loading}
+                onClick={start}
               >
-                <Play size={18} />
-                Продолжить сканирование
+                <Camera size={19} />
+                {opening ? "Открываю камеру…" : "Включить камеру"}
               </button>
-            ) : null}
-            <button
-              class="soft"
-              disabled={loading || opening}
-              onClick={() => run()}
-            >
-              <ScanLine size={18} />
-              Проверить кадр
-            </button>
+            </div>
           </>
         )}
-        <label class="soft file">
-          <Images size={18} />
-          {loading && !live ? "Читаю снимок…" : "Выбрать фотографии"}
-          <input
-            type="file"
-            accept="image/*"
-            multiple
-            disabled={loading}
-            onChange={(e) => {
-              let files = Array.from(e.currentTarget.files || []);
-              e.currentTarget.value = "";
-              if (files.length) {
-                if (live) stop();
-                void run(files);
-              }
-            }}
-          />
-        </label>
-        <small>
-          {mode === "package"
-            ? "До 10 фото за раз. Можно снять несколько упаковок с читаемыми названиями."
-            : hasPhotos
-              ? "Сначала проверяем сходство с вашими фото. Для сложных кадров загрузится модель распознавания."
-              : "Для поиска по кузову добавьте фотографию машинки в «Мой гараж»."}{" "}
-          Снимки остаются на устройстве.
-        </small>
-        {code && <small>Штрихкод {code} · может быть общим для серии</small>}
-        <div class="search">
-          <Search size={18} />
-          <input
-            aria-label="Название или код"
-            placeholder="Название или артикул"
-            value={words}
-            onFocus={() => {
-              if (live && auto) pause();
-            }}
-            onInput={(e) => edit(e.currentTarget.value)}
-          />
-          <button
-            onClick={() => {
-              const r = recognize(words, all());
-              if (code && r.length)
-                collect(r.map((items) => ({ key: items[0].id, items, code })));
-              else search(words);
-            }}
-          >
-            Найти
-          </button>
-        </div>
       </div>
-      {groups.length > 0 && (
+      {!live && (
         <>
-          <div class="row section">
-            <h2>За этот сеанс</h2>
-            <button
-              class="text"
-              onClick={() => {
-                mark(undefined);
-                previous.clear();
-                set([]);
-                last.current = [];
-              }}
-            >
-              Очистить
-            </button>
+          <div class="scan-import">
+            <p role="status">{msg}</p>
+            <label class="soft file">
+              <Images size={18} />
+              {loading && !live ? "Читаю снимок…" : "Выбрать фотографии"}
+              <input
+                type="file"
+                accept="image/*"
+                multiple
+                disabled={loading}
+                onChange={(e) => {
+                  let files = Array.from(e.currentTarget.files || []);
+                  e.currentTarget.value = "";
+                  if (files.length) {
+                    if (live) stop();
+                    void run(files);
+                  }
+                }}
+              />
+            </label>
+            <small>
+              {mode === "package"
+                ? "До 10 фото за раз. Можно снять несколько упаковок с читаемыми названиями."
+                : hasPhotos
+                  ? "Сначала проверяем сходство с вашими фото. Для сложных кадров загрузится модель распознавания."
+                  : "Для поиска по кузову добавьте фотографию машинки в «Мой гараж»."}{" "}
+              Снимки остаются на устройстве.
+            </small>
+            {code && (
+              <small>Штрихкод {code} · может быть общим для серии</small>
+            )}
+            <div class="search">
+              <Search size={18} />
+              <input
+                aria-label="Название или код"
+                placeholder="Часть названия или артикул"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter")
+                    e.currentTarget.parentElement
+                      ?.querySelector("button")
+                      ?.click();
+                }}
+                value={words}
+                onFocus={() => {
+                  if (live && auto) pause();
+                }}
+                onInput={(e) => edit(e.currentTarget.value)}
+              />
+              <button
+                onClick={() => {
+                  const r = recognize(words, db);
+                  if (r.length) {
+                    collect(
+                      r.map((items) => ({ key: items[0].id, items, code })),
+                    );
+                    requestAnimationFrame(() =>
+                      document.getElementById("scan-history")?.scrollIntoView(),
+                    );
+                  } else search(words);
+                }}
+              >
+                Найти
+              </button>
+            </div>
           </div>
-          <label>
-            Цена на полке за штуку, ₽
-            <input
-              type="number"
-              min="0"
-              inputMode="decimal"
-              value={buy}
-              onInput={(e) => price(e.currentTarget.value)}
-            />
-          </label>
-          {groups.map((g) => (
-            <div class="box" key={g.key}>
-              {g.key === "Визуально похожие" && (
-                <small>
-                  {g.partial
-                    ? "Сходство по фрагменту фото · проверьте варианты"
-                    : "Сходство с личным фото · проверьте модель и выпуск вручную"}
-                </small>
-              )}
-              {g.items.slice(0, more === g.key ? 60 : 3).map((c) => {
-                const e = estimates.get(c.id);
-                const m = market(prices(), c.id, "В упаковке", s.settings.city),
-                  p = profit(
-                    Math.round(+buy * 100),
-                    m.median,
-                    s.settings.rate,
-                    s.settings.cost,
-                    s.settings.goal,
-                  );
-                return (
-                  <button class="result" onClick={() => accept(c, g.code)}>
-                    {images[c.id] && (
-                      <img
-                        class="scan-thumb"
-                        referrerPolicy="no-referrer"
-                        loading="lazy"
-                        src={photoUrl(images[c.id])}
-                        alt={images[c.id][2] ? "Пример модели" : c.name}
-                        onError={(e) => (e.currentTarget.hidden = true)}
-                      />
-                    )}
-                    <b>{c.name}</b>
-                    {!!images[c.id]?.[2] && (
-                      <small>Фото похожего выпуска</small>
-                    )}
-                    <small>
-                      {c.sku} · {c.year} · {c.color} · {c.kind}
-                    </small>
-                    <span>
-                      {m.median && !m.stale
-                        ? "В упаковке · " + rub(m.median)
-                        : e
-                          ? (e.grade > 1 ? "≈ " : "") +
-                            rounded(e.amount) +
-                            " · США · " +
-                            gradeLabel[e.grade]
-                          : "Нет свежей цены"}{" "}
-                      {m.reliable && +buy > 0
-                        ? " · " +
-                          (p.net <= 0
-                            ? "Невыгодно"
-                            : p.roi >= s.settings.goal
-                              ? "Выгодно"
-                              : "С осторожностью") +
-                          " · " +
-                          rub(p.net)
-                        : usable(e) && +buy > 0
-                          ? " · расчёт по США " +
-                            rub(
-                              profit(
-                                Math.round(+buy * 100),
-                                Math.round(usable(e) / 100) * 100,
-                                s.settings.rate,
-                                s.settings.cost,
-                                s.settings.goal,
-                              ).net,
-                            )
-                          : " · Сверить"}
-                    </span>
-                  </button>
-                );
-              })}
-              {g.items.length > 3 && (
+          <div id="scan-history" />
+          {groups.length > 0 && (
+            <>
+              <div class="row section">
+                <h2>За этот сеанс</h2>
                 <button
                   class="text"
-                  onClick={() => expand(more === g.key ? "" : g.key)}
+                  onClick={() => {
+                    mark(undefined);
+                    previous.clear();
+                    set([]);
+                    last.current = [];
+                  }}
                 >
-                  {more === g.key ? "Свернуть" : "Другие выпуски"}
+                  Очистить
                 </button>
-              )}
-            </div>
-          ))}
+              </div>
+              <label>
+                Цена на полке за штуку, ₽
+                <input
+                  type="number"
+                  min="0"
+                  inputMode="decimal"
+                  value={buy}
+                  onInput={(e) => price(e.currentTarget.value)}
+                />
+              </label>
+              {groups.map((g) => (
+                <div class="box" key={g.key}>
+                  {g.key === "Визуально похожие" && (
+                    <small>
+                      {g.partial
+                        ? "Сходство по фрагменту фото · проверьте варианты"
+                        : "Сходство с личным фото · проверьте модель и выпуск вручную"}
+                    </small>
+                  )}
+                  {g.items.slice(0, more === g.key ? 60 : 3).map((c) => {
+                    const e = estimates.get(c.id);
+                    const m = market(
+                        prices(),
+                        c.id,
+                        "В упаковке",
+                        s.settings.city,
+                      ),
+                      p = profit(
+                        Math.round(+buy * 100),
+                        m.median,
+                        s.settings.rate,
+                        s.settings.cost,
+                        s.settings.goal,
+                      );
+                    return (
+                      <button class="result" onClick={() => accept(c, g.code)}>
+                        {images[c.id] && (
+                          <img
+                            class="scan-thumb"
+                            referrerPolicy="no-referrer"
+                            loading="lazy"
+                            src={photoUrl(images[c.id])}
+                            alt={images[c.id][2] ? "Пример модели" : c.name}
+                            onError={(e) => (e.currentTarget.hidden = true)}
+                          />
+                        )}
+                        <b>{c.name}</b>
+                        {!!images[c.id]?.[2] && (
+                          <small>Фото похожего выпуска</small>
+                        )}
+                        <small>
+                          {c.sku} · {c.year} · {c.color} · {c.kind}
+                        </small>
+                        <span>
+                          {m.median && !m.stale
+                            ? "В упаковке · " + rub(m.median)
+                            : e
+                              ? (e.grade > 1 ? "≈ " : "") +
+                                rounded(e.amount) +
+                                " · США · " +
+                                gradeLabel[e.grade]
+                              : "Нет свежей цены"}{" "}
+                          {m.reliable && +buy > 0
+                            ? " · " +
+                              (p.net <= 0
+                                ? "Невыгодно"
+                                : p.roi >= s.settings.goal
+                                  ? "Выгодно"
+                                  : "С осторожностью") +
+                              " · " +
+                              rub(p.net)
+                            : usable(e) && +buy > 0
+                              ? " · расчёт по США " +
+                                rub(
+                                  profit(
+                                    Math.round(+buy * 100),
+                                    Math.round(usable(e) / 100) * 100,
+                                    s.settings.rate,
+                                    s.settings.cost,
+                                    s.settings.goal,
+                                  ).net,
+                                )
+                              : " · Сверить"}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  {g.items.length > 3 && (
+                    <button
+                      class="text"
+                      onClick={() => expand(more === g.key ? "" : g.key)}
+                    >
+                      {more === g.key ? "Свернуть" : "Другие выпуски"}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </>
+          )}
         </>
       )}
-    </>
+    </section>
   );
 }

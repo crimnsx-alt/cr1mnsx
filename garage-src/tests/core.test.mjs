@@ -94,3 +94,28 @@ test("cropped names keep plausible variants without completing partial product c
       .some((c) => c.sku === "HYW59"),
   );
 });
+test("small captions with OCR noise and missing manufacturer letters", () => {
+  for (const caption of [
+    "Nossan skyline gr34 X McQuee",
+    "Nessan skylhne",
+    "Nissan sky",
+    "ниссан скай",
+    "san sky",
+    "Skyline gt-r",
+  ]) {
+    const top = recognize(caption, cars)[0]?.[0];
+    assert.ok(top?.name.includes("Skyline"), caption + " -> " + top?.name);
+    if (caption.includes("34")) assert.ok(top.name.includes("34"));
+  }
+  for (const word of [
+    "Nissan",
+    "premium",
+    "Made in Malaysia",
+    "HYW5",
+    "2025",
+    "HOT WHEELS",
+    "O melhor presente den",
+  ])
+    assert.equal(recognize(word, cars).length, 0, word);
+  assert.equal(recognize("HYW 59", cars)[0][0].sku, "HYW59");
+});

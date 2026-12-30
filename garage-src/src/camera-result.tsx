@@ -1,14 +1,21 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ComponentType } from "preact";
-import { ChevronRight } from "lucide-preact";
+import { ChevronRight, Pin, PinOff } from "lucide-preact";
 import { market, type Car } from "./domain";
 import { rounded } from "./guide";
 import { estimates, prices, state } from "./store";
-import { gray, paintVideo, side, tracker, type Point } from "./tracking";
+import {
+  gray,
+  paintVideo,
+  side,
+  trackPoint,
+  pricePositions,
+  type Point,
+} from "./tracking";
 
 export type Target = Point & {
   group: Car[];
-  kind: "label" | "visual" | "fragment" | "barcode";
+  kind: "label" | "uncertain" | "visual" | "fragment" | "barcode";
 };
 export type Detection = { targets: Target[]; pixels: Uint8Array; time: number };
 
@@ -66,131 +73,220 @@ export function CameraResult({
   view: (c: Car) => void;
   Picture: PhotoComponent;
 }) {
-  const [selected, select] = useState("");
+  const [selected, select] = useState(match.targets[0].group[0].id);
+  const [pinned, setPinned] = useState("");
+  const lock = useRef("");
+  const pin = (id: string) => {
+    lock.current = id;
+    setPinned(id);
+  };
   const [edition, choose] = useState("");
-  const target =
-    match.targets.find((t) => t.group[0].id === selected) ?? match.targets[0];
+  const layer = useRef<HTMLDivElement>(null);
+  const makeTrack = (t: Target) => ({
+    ...t,
+    id: t.group[0].id,
+    motion: trackPoint(match.pixels, t, match.time),
+  });
+  type Track = ReturnType<typeof makeTrack>;
+  const [targets, setTargets] = useState(() => match.targets.map(makeTrack));
+  const previous = useRef(match);
+  const active =
+    targets.find((t) => t.id === pinned) ??
+    targets.find((t) => t.id === selected) ??
+    targets[0];
   const index = Math.max(
     0,
-    target.group.findIndex((c) => c.id === edition),
+    active.group.findIndex((c) => c.id === edition),
   );
-  const car = target.group[index];
-
+  const car = active.group[index];
   const price = priceFor(car, loose);
-  const layer = useRef<HTMLDivElement>(null);
   const label =
-    target.kind === "fragment"
-      ? "По фрагменту"
-      : target.kind === "visual"
+    active.kind === "fragment"
+      ? "Фрагмент"
+      : active.kind === "visual"
         ? "По фото"
-        : target.kind === "barcode"
+        : active.kind === "barcode"
           ? "Общий код"
-          : target.group.length > 1
-            ? "Вариант"
-            : "Выпуск";
+          : active.kind === "uncertain"
+            ? "Возможно"
+            : active.group.length > 1
+              ? "Вариант"
+              : "Выпуск";
+  const approx = (t: Target, value: string) =>
+    (t.kind !== "label" || t.group.length > 1) &&
+    /[0-9]/.test(value) &&
+    !value.startsWith("≈")
+      ? "≈ " + value
+      : value;
   useEffect(() => {
-    if (paused) return;
+    if (previous.current === match) return;
+    previous.current = match;
+    // OCR may return only a subset. Keep independently tracked neighbours.
+    const fresh = match.targets.map(makeTrack);
+    for (const t of fresh) {
+      const old = targets.find((o) => o.id === t.id);
+      if (!old) continue;
+      if (t.id === lock.current) t.group = old.group;
+      if (old.kind === "label" && t.kind === "uncertain") t.kind = "label";
+    }
+    const keep = targets.filter(
+      (t) =>
+        !fresh.some((f) => f.id === t.id) &&
+        (t.id === pinned ||
+          !fresh.some(
+            (f) =>
+              Math.hypot(f.x - t.motion.point.x, f.y - t.motion.point.y) <
+              0.085,
+          )),
+    );
+
+    const merged = [...fresh, ...keep];
+    const order = (t: Track) =>
+      t.id === pinned ? 0 : t.id === active.id ? 1 : 2;
+    merged.sort((a, b) => order(a) - order(b));
+    if (!merged.some((t) => t.id === selected)) select(merged[0].id);
+    setTargets(merged.slice(0, 5));
+  }, [match]);
+  useEffect(() => {
     const ctx = surface();
-    const points = match.targets.map((t) => tracker(match.pixels, t));
-    let lastSeen = performance.now();
-    let first = true;
-    const card = layer.current!.querySelector<HTMLElement>(".scan-card")!;
+    const root = layer.current!;
+    const card = root.querySelector<HTMLElement>(".scan-card")!;
+    const tags = Array.from(root.querySelectorAll<HTMLElement>(".scan-tag"));
+    const pauseAt = performance.now();
     const move = () => {
-      if (!layer.current || video.readyState < 2 || !video.clientWidth) return;
-      paintVideo(video, ctx);
-      const screen = gray(ctx);
+      if (!video.clientWidth || video.readyState < 2) return;
       const now = performance.now();
-      match.targets.forEach((t, i) => {
-        const follow = points[i];
-        const point = follow?.(screen, first ? 22 : 10);
-        const pin = layer.current?.children[i] as HTMLElement | undefined;
-        if (!pin) return;
-        if (point) {
-          pin.style.left = point.x * 100 + "%";
-          pin.style.top = point.y * 100 + "%";
-          if (t === target) lastSeen = now;
-        }
-        pin.hidden = !!follow && !point;
-        if (t === target && layer.current) {
-          if (point) {
-            card.style.setProperty("--x", point.x * 100 + "%");
-            card.style.setProperty("--y", point.y * 100 + "%");
-            card.style.setProperty(
-              "--yaw",
-              Math.max(-15, Math.min(15, -7 + (point.x - 0.5) * 46)) + "deg",
-            );
-            card.style.setProperty(
-              "--pitch",
-              Math.max(-12, Math.min(12, 8 - (point.y - 0.5) * 32)) + "deg",
-            );
-            card.style.setProperty("--shine", Math.round(point.x * 100) + "%");
-            if (point.y > 0.62 || point.y < 0.46)
-              card.classList.toggle("above", point.y > 0.62);
-          }
-          card.classList.toggle("lost", !!follow && !point);
+      const w = root.clientWidth,
+        h = root.clientHeight;
+      if (!paused) paintVideo(video, ctx);
+      const screen = paused ? null : gray(ctx);
+      const alive = targets.filter((t) => {
+        if (!screen) return true;
+        const visible = t.motion.update(screen, now);
+        return visible || t.id === lock.current;
+      });
+      if (!alive.length) {
+        clear();
+        return;
+      }
+      if (alive.length !== targets.length) {
+        setTargets(alive);
+        return;
+      }
+      const toolsBottom =
+        root
+          .parentElement!.querySelector(".scan-tools")!
+          .getBoundingClientRect().bottom - root.getBoundingClientRect().top;
+      // Leave space for a package at the bottom, including its caption.
+      const dockTop =
+        root.parentElement!.querySelector<HTMLElement>(".scan-dock")!.offsetTop;
+      const activeY = active.motion.point.y * h;
+      if (activeY > dockTop - card.offsetHeight - 27)
+        card.classList.add("upper");
+      else if (activeY < dockTop - card.offsetHeight - 81)
+        card.classList.remove("upper");
+      const upper = card.classList.contains("upper");
+      const top =
+        (upper ? card.offsetTop + card.offsetHeight : toolsBottom) + 29;
+      const bottom = h - (upper ? dockTop : card.offsetTop) + 28;
+      const centers = pricePositions(
+        targets.map((t) => t.motion.point),
+        w,
+        h,
+        top,
+        bottom,
+      );
+      targets.forEach((t, i) => {
+        const tag = tags[i],
+          p = t.motion.point;
+        const { x, y } = centers[i];
+        const dx = p.x * w - x,
+          dy = p.y * h - y;
+        tag.style.left = x + "px";
+        tag.style.top = y + "px";
+        tag.style.setProperty("--distance", Math.hypot(dx, dy) + "px");
+        tag.style.setProperty("--direction", Math.atan2(dy, dx) + "rad");
+        tag.classList.toggle("lost", t.motion.lost);
+        tag.hidden = t.motion.lost && t.id === pinned;
+        if (t === active) {
+          card.style.setProperty("--yaw", (p.x - 0.5) * 16 + "deg");
+          card.style.setProperty("--shine", p.x * 100 + "%");
         }
       });
-      first = false;
-      if (
-        (points[match.targets.indexOf(target)] && now - lastSeen > 1300) ||
-        now - match.time > 6500
-      )
-        clear();
     };
     move();
-    const id = setInterval(move, 65);
-    return () => clearInterval(id);
-  }, [match, paused, target, video]);
+    const id = paused ? undefined : setInterval(move, 65);
+    return () => {
+      clearInterval(id);
+      if (paused)
+        for (const t of targets) t.motion.seen += performance.now() - pauseAt;
+    };
+  }, [targets, paused, pinned, active, video]);
   return (
     <div ref={layer} class="scan-targets">
-      {match.targets.map((t, i) => (
-        <button
-          type="button"
-          class="scan-pin"
-          key={t.group[0].id}
-          aria-label={"Выбрать " + t.group[0].name}
-          aria-pressed={t === target}
-          onClick={() => {
-            select(t.group[0].id);
-            choose("");
-          }}
-          style={{ left: t.x * 100 + "%", top: t.y * 100 + "%" }}
-        >
-          <i class="scan-orbit" aria-hidden="true" />
-          <span>{match.targets.length > 1 ? i + 1 : ""}</span>
-        </button>
-      ))}
-      <div
-        class={"scan-card" + (target.y > 0.55 ? " above" : "")}
-        style={{ "--x": target.x * 100 + "%", "--y": target.y * 100 + "%" }}
-      >
+      {targets.map((t) => {
+        const item = t === active ? car : t.group[0];
+        const cost = priceFor(item, loose);
+        return (
+          <button
+            type="button"
+            class="scan-tag"
+            key={t.id}
+            aria-label={"Выбрать " + item.name + " " + approx(t, cost.value)}
+            aria-pressed={t === active}
+            onClick={() => {
+              select(t.id);
+              pin("");
+              if (t !== active) choose("");
+            }}
+          >
+            <i aria-hidden="true" />
+            <span>{approx(t, cost.value)}</span>
+          </button>
+        );
+      })}
+      <div class="scan-card">
         <button class="scan-open" onClick={() => view(car)}>
           <span class="thumb" key={car.id}>
             <Picture c={car} actual />
           </span>
           <span class="scan-details">
             <small>
-              {label} · {car.year} {car.sku}
+              {pinned ? "Закреплено" : label} · {car.year} {car.sku}
             </small>
             <b>{car.name}</b>
             <span class="scan-price">
-              <strong>{price.value}</strong>
+              <strong>{approx(active, price.value)}</strong>
               <small>{price.label}</small>
             </span>
           </span>
         </button>
-        {target.group.length > 1 && (
+        {active.group.length > 1 && (
           <button
             class="scan-next"
             aria-label="Следующий вариант"
             onClick={() =>
-              choose(target.group[(index + 1) % target.group.length].id)
+              choose(active.group[(index + 1) % active.group.length].id)
             }
           >
             <ChevronRight size={20} />
-            {index + 1}/{target.group.length}
+            {index + 1}/{active.group.length}
           </button>
         )}
+        <button
+          class="scan-lock"
+          onPointerDown={(e) =>
+            e.currentTarget.setPointerCapture?.(e.pointerId)
+          }
+          aria-label={pinned ? "Открепить цену" : "Закрепить цену"}
+          aria-pressed={!!pinned}
+          onClick={() => {
+            select(active.id);
+            pin(pinned ? "" : active.id);
+          }}
+        >
+          {pinned ? <PinOff size={19} /> : <Pin size={19} />}
+        </button>
       </div>
     </div>
   );

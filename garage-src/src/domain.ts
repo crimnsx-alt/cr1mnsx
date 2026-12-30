@@ -102,6 +102,7 @@ const alias: Record<string, string> = {
   ниссан: "nissan",
   нисан: "nissan",
   скаилаин: "skyline",
+  скаи: "sky",
   порш: "porsche",
   порше: "porsche",
   феррари: "ferrari",
